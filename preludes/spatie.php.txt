@@ -1,0 +1,1078 @@
+<?php
+/* =====================================================================
+   spatie/laravel-permission v6, lab edition.
+   A small, readable re-implementation of the package's public API on top
+   of Laravel Lite. Same tables, same lookups, same cache, same Gate hook,
+   so the code you write here is the code you write in a real app.
+   Everything is plain global classes; the real `Spatie\Permission\...`
+   names are registered with class_alias() at the bottom.
+   ===================================================================== */
+
+/* ------------------------------------------------- config/permission.php */
+Config::set('permission', [
+    'models' => ['permission' => 'Spatie\Permission\Models\Permission', 'role' => 'Spatie\Permission\Models\Role'],
+    'table_names' => [
+        'roles' => 'roles', 'permissions' => 'permissions',
+        'model_has_permissions' => 'model_has_permissions', 'model_has_roles' => 'model_has_roles',
+        'role_has_permissions' => 'role_has_permissions',
+    ],
+    'column_names' => ['role_pivot_key' => null, 'permission_pivot_key' => null, 'model_morph_key' => 'model_id', 'team_foreign_key' => 'team_id'],
+    'register_permission_check_method' => true,
+    'teams' => false,
+    'display_permission_in_exception' => false,
+    'display_role_in_exception' => false,
+    'enable_wildcard_permission' => false,
+    'cache' => ['expiration_time' => '24 hours', 'key' => 'spatie.permission.cache', 'store' => 'default'],
+]);
+Config::set('auth', ['defaults' => ['guard' => 'web'], 'guards' => ['web' => ['driver' => 'session', 'provider' => 'users']], 'providers' => ['users' => ['driver' => 'eloquent', 'model' => 'User']]]);
+
+/* ------------------------------------------ the package migration (+ users) */
+Schema::create('users', function (Blueprint $table) {
+    $table->id();
+    $table->string('name');
+    $table->string('email')->nullable()->unique();
+    $table->timestamps();
+});
+Schema::create('permissions', function (Blueprint $table) {
+    $table->bigIncrements('id');
+    $table->string('name');
+    $table->string('guard_name');
+    $table->timestamps();
+    $table->unique(['name', 'guard_name']);
+});
+Schema::create('roles', function (Blueprint $table) {
+    $table->bigIncrements('id');
+    $table->string('name');
+    $table->string('guard_name');
+    $table->timestamps();
+    $table->unique(['name', 'guard_name']);
+});
+Schema::create('model_has_permissions', function (Blueprint $table) {
+    $table->unsignedBigInteger('permission_id');
+    $table->string('model_type');
+    $table->unsignedBigInteger('model_id');
+    $table->primary(['permission_id', 'model_id', 'model_type']);
+});
+Schema::create('model_has_roles', function (Blueprint $table) {
+    $table->unsignedBigInteger('role_id');
+    $table->string('model_type');
+    $table->unsignedBigInteger('model_id');
+    $table->primary(['role_id', 'model_id', 'model_type']);
+});
+Schema::create('role_has_permissions', function (Blueprint $table) {
+    $table->unsignedBigInteger('permission_id');
+    $table->unsignedBigInteger('role_id');
+    $table->primary(['permission_id', 'role_id']);
+});
+
+/* --------------------------------------------------------------- helpers */
+
+/** Flatten arrays / collections of names, ids and models (like collect($x)->flatten()). */
+function spatie_flatten($items): array
+{
+    $out = [];
+    foreach ((is_array($items) ? $items : [$items]) as $item) {
+        if ($item instanceof Collection) $item = $item->all();
+        if (is_array($item)) $out = array_merge($out, spatie_flatten($item));
+        elseif ($item !== null && $item !== '') $out[] = $item;
+    }
+    return $out;
+}
+
+/** 'writer|editor' → ['writer', 'editor'] */
+function spatie_pipe($value)
+{
+    if (is_string($value) && str_contains($value, '|')) return array_map('trim', explode('|', $value));
+    return $value;
+}
+
+/** Human label for traces: strings quoted, models by name. */
+function spatie_describe($value): string
+{
+    if ($value instanceof Collection) $value = $value->all();
+    if (is_array($value)) return implode(', ', array_map('spatie_describe', $value));
+    if ($value instanceof Model) return "'" . $value->name . "'";
+    if (is_int($value)) return "#$value";
+    return "'" . $value . "'";
+}
+
+function spatie_who($model): string
+{
+    if ($model instanceof Role) return "role '{$model->name}'";
+    if ($model instanceof Permission) return "permission '{$model->name}'";
+    return $model->name ?? (class_basename($model) . ' #' . $model->getKey());
+}
+
+function spatie_names($models): string
+{
+    $names = collect($models)->map(fn ($m) => $m->name)->all();
+    return '[' . implode(', ', $names) . ']';
+}
+
+/* ------------------------------------------------------------- exceptions */
+
+class PermissionDoesNotExist extends \InvalidArgumentException
+{
+    public static function create(string $permissionName, ?string $guardName): static
+    {
+        return new static("There is no permission named `{$permissionName}` for guard `{$guardName}`.");
+    }
+    public static function withId($permissionId, ?string $guardName): static
+    {
+        return new static("There is no [permission] with ID `{$permissionId}` for guard `{$guardName}`.");
+    }
+}
+class RoleDoesNotExist extends \InvalidArgumentException
+{
+    public static function named(string $roleName, ?string $guardName): static
+    {
+        return new static("There is no role named `{$roleName}` for guard `{$guardName}`.");
+    }
+    public static function withId($roleId, ?string $guardName): static
+    {
+        return new static("There is no role with ID `{$roleId}` for guard `{$guardName}`.");
+    }
+}
+class PermissionAlreadyExists extends \InvalidArgumentException
+{
+    public static function create(string $permissionName, string $guardName): static
+    {
+        return new static("A `{$permissionName}` permission already exists for guard `{$guardName}`.");
+    }
+}
+class RoleAlreadyExists extends \InvalidArgumentException
+{
+    public static function create(string $roleName, string $guardName): static
+    {
+        return new static("A role `{$roleName}` already exists for guard `{$guardName}`.");
+    }
+}
+class GuardDoesNotMatch extends \InvalidArgumentException
+{
+    public static function create(string $givenGuard, Collection $expectedGuards): static
+    {
+        return new static("The given role or permission should use guard `{$expectedGuards->implode(', ')}` instead of `{$givenGuard}`.");
+    }
+}
+/** 403 from the role / permission middleware. */
+class UnauthorizedException extends HttpException
+{
+    private array $requiredRoles = [];
+    private array $requiredPermissions = [];
+
+    public static function forRoles(array $roles): static
+    {
+        $message = 'User does not have the right roles.';
+        if (config('permission.display_role_in_exception')) $message .= ' Necessary roles are ' . implode(', ', $roles);
+        $e = new static(403, $message);
+        $e->requiredRoles = $roles;
+        return $e;
+    }
+    public static function forPermissions(array $permissions): static
+    {
+        $message = 'User does not have the right permissions.';
+        if (config('permission.display_permission_in_exception')) $message .= ' Necessary permissions are ' . implode(', ', $permissions);
+        $e = new static(403, $message);
+        $e->requiredPermissions = $permissions;
+        return $e;
+    }
+    public static function forRolesOrPermissions(array $rolesOrPermissions): static
+    {
+        $message = 'User does not have any of the necessary access rights.';
+        if (config('permission.display_permission_in_exception') && config('permission.display_role_in_exception')) $message .= ' Necessary roles or permissions are ' . implode(', ', $rolesOrPermissions);
+        $e = new static(403, $message);
+        $e->requiredPermissions = $rolesOrPermissions;
+        return $e;
+    }
+    public static function missingTraitHasRoles($user): static
+    {
+        $class = get_class($user);
+        return new static(403, "Authorizable class `{$class}` must use Spatie\\Permission\\Traits\\HasRoles trait.");
+    }
+    public static function notLoggedIn(): static { return new static(403, 'User is not logged in.'); }
+    public function getRequiredRoles(): array { return $this->requiredRoles; }
+    public function getRequiredPermissions(): array { return $this->requiredPermissions; }
+}
+
+/* ------------------------------------------------------ PermissionRegistrar */
+
+/**
+ * The heart of the package: loads ALL permissions (with the ids of the roles
+ * that have them) once, keeps them in the cache, and hooks into the Gate.
+ */
+class PermissionRegistrar
+{
+    public static string $cacheKey = 'spatie.permission.cache';
+    public static $cacheExpiration = '24 hours';
+    public string $pivotRole = 'role_id';
+    public string $pivotPermission = 'permission_id';
+    public bool $teams = false;
+    protected ?Collection $permissions = null;
+    protected int $quiet = 0;
+    /** true once a check (not a write) has read the cached permissions: only then are cache events traced */
+    protected bool $announced = false;
+
+    public function __construct()
+    {
+        static::$cacheKey = config('permission.cache.key', 'spatie.permission.cache');
+        static::$cacheExpiration = config('permission.cache.expiration_time', '24 hours');
+    }
+
+    public function getCacheStore(): CacheStore { return app(CacheStore::class); }
+    public function getPermissionClass(): string { return Permission::class; }
+    public function getRoleClass(): string { return Role::class; }
+    public function setPermissionClass($class): static { return $this; }
+    public function setRoleClass($class): static { return $this; }
+
+    /** Real package: PermissionServiceProvider::boot() calls this. */
+    public function registerPermissions($gate = null): bool
+    {
+        Gate::before(function ($user, string $ability, $args = []) {
+            if (!is_object($user) || !method_exists($user, 'checkPermissionTo')) return null;
+            $args = is_array($args) ? $args : [$args];
+            $guard = is_string($args[0] ?? null) && !class_exists($args[0]) ? $args[0] : null;
+            $ok = $user->checkPermissionTo($ability, $guard);
+            lab_trace("Spatie's Gate::before hook: checkPermissionTo('$ability') is " . ($ok ? 'true → returns true (Gate stops: allowed)' : 'false → returns null (Gate keeps looking)'), 'step');
+            return $ok ?: null;
+        });
+        return true;
+    }
+
+    public function isLoaded(): bool { return $this->permissions !== null; }
+
+    /** Run without tracing cache rebuilds (used by the package's own write methods). */
+    public function quietly(callable $cb)
+    {
+        $this->quiet++;
+        try { return $cb(); } finally { $this->quiet--; }
+    }
+
+    /** Public API: drop the cached permissions (cache store + in-memory copy). */
+    public function forgetCachedPermissions(): bool
+    {
+        $this->permissions = null;
+        $this->announced = false;
+        $had = $this->getCacheStore()->has(static::$cacheKey);
+        $this->getCacheStore()->forget(static::$cacheKey);
+        lab_trace("forgetCachedPermissions(): '" . static::$cacheKey . "' " . ($had ? 'removed from the cache' : 'was not cached anyway') . '. The next permission check reloads everything from the database.', 'event');
+        return true;
+    }
+
+    /** What the package's own models/methods call after a change (RefreshesPermissionCache). */
+    public function flushFrom(string $why): void
+    {
+        $was = $this->getCacheStore()->has(static::$cacheKey) && $this->announced;
+        $this->permissions = null;
+        $this->announced = false;
+        $this->getCacheStore()->forget(static::$cacheKey);
+        if ($was) lab_trace("Permission cache flushed automatically by the package ($why), so the next check reloads it", 'event');
+    }
+
+    public function clearPermissionsCollection(): void { $this->permissions = null; }
+
+    protected function loadPermissions(): void
+    {
+        if ($this->permissions !== null) {
+            $this->announce('already loaded earlier in this request');
+            return;
+        }
+        $store = $this->getCacheStore();
+        if ($store->has(static::$cacheKey)) {
+            $data = $store->get(static::$cacheKey);
+            $how = 'read from the cache store (no queries)';
+        } else {
+            $how = 'loaded from the DB (permissions + role_has_permissions)';
+            $roles = DB::table('roles')->get()->keyBy('id');
+            $links = DB::table('role_has_permissions')->get();
+            $data = ['permissions' => [], 'roles' => []];
+            foreach ($roles as $r) $data['roles'][] = (array) $r;
+            foreach (DB::table('permissions')->get() as $p) {
+                $row = (array) $p;
+                $row['roles'] = $links->where('permission_id', $p->id)->pluck('role_id')->values()->all();
+                $data['permissions'][] = $row;
+            }
+            $store->put(static::$cacheKey, $data, static::$cacheExpiration);
+        }
+        $roleModels = [];
+        foreach ($data['roles'] as $r) $roleModels[$r['id']] = (new Role())->newFromBuilder($r);
+        $perms = [];
+        foreach ($data['permissions'] as $p) {
+            $roleIds = $p['roles'];
+            unset($p['roles']);
+            $model = (new Permission())->newFromBuilder($p);
+            $model->setRelation('roles', collect(array_values(array_filter(array_map(fn ($id) => $roleModels[$id] ?? null, $roleIds)))));
+            $perms[] = $model;
+        }
+        $this->permissions = collect($perms);
+        $this->announce($how);
+    }
+
+    /** Trace (once per load) that checks now read permissions from the cache. */
+    protected function announce(string $how): void
+    {
+        if ($this->quiet || $this->announced) return;
+        $this->announced = true;
+        lab_trace('Permission cache: ' . $this->permissions->count() . " permissions, each with the ids of the roles that have it, $how and kept under '" . static::$cacheKey . "'. Permission lookups now read this copy, not the tables.", 'info');
+    }
+
+    /** All permissions (from the cache), optionally filtered: ['name' => ..., 'guard_name' => ...] */
+    public function getPermissions(array $params = [], bool $onlyOne = false)
+    {
+        $this->loadPermissions();
+        $filter = function ($p) use ($params) {
+            foreach ($params as $k => $v) if ($p->getAttribute($k) != $v) return false;
+            return true;
+        };
+        if ($onlyOne) return $this->permissions->first($filter);
+        return $this->permissions->filter($filter)->values();
+    }
+
+    /** Teams are not part of the lab edition. */
+    public function setPermissionsTeamId($id): void { throw new \LogicException('Teams are not supported in the lab edition of laravel-permission.'); }
+    public function getPermissionsTeamId() { return null; }
+
+    public static function isUid($value): bool { return is_string($value) && preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-/i', $value) === 1; }
+}
+Container::getInstance()->singleton(PermissionRegistrar::class);
+Container::getInstance()->singleton('Spatie\Permission\PermissionRegistrar', fn () => app(PermissionRegistrar::class));
+
+/* ------------------------------------------------------- HasPermissions */
+
+trait HasPermissions
+{
+    public static function bootHasPermissions(): void
+    {
+        static::deleting(function ($model) {
+            if (!($model instanceof Permission)) $model->permissions()->detach();
+            if ($model instanceof Role) $model->users()->detach();
+        });
+    }
+
+    /** Direct permissions: model_has_permissions (model_type = this class). */
+    public function permissions(): BelongsToMany
+    {
+        return $this->morphToMany(Permission::class, 'model', 'model_has_permissions', 'model_id', 'permission_id');
+    }
+
+    public function getDefaultGuardName(): string
+    {
+        if ($this instanceof Role || $this instanceof Permission) return $this->getAttribute('guard_name') ?? 'web';
+        return $this->getGuardNames()->first() ?? 'web';
+    }
+
+    public function getGuardNames(): Collection
+    {
+        if ($this instanceof Role || $this instanceof Permission) return collect([$this->getAttribute('guard_name') ?? 'web']);
+        if (property_exists($this, 'guard_name')) return collect((array) $this->guard_name);
+        return collect(['web']);
+    }
+
+    protected function ensureModelSharesGuard($roleOrPermission): void
+    {
+        if (!$this->getGuardNames()->contains($roleOrPermission->guard_name)) {
+            throw GuardDoesNotMatch::create($roleOrPermission->guard_name, $this->getGuardNames());
+        }
+    }
+
+    /** name / id / model → Permission model (throws PermissionDoesNotExist). */
+    protected function filterPermission($permission, $guardName = null)
+    {
+        if (is_string($permission) && !PermissionRegistrar::isUid($permission)) {
+            $permission = Permission::findByName($permission, $guardName ?? $this->getDefaultGuardName());
+        }
+        if (is_int($permission) || PermissionRegistrar::isUid($permission)) {
+            $permission = Permission::findById($permission, $guardName ?? $this->getDefaultGuardName());
+        }
+        if (!$permission instanceof Permission) throw new PermissionDoesNotExist();
+        return $permission;
+    }
+
+    public function getStoredPermission($permissions)
+    {
+        if (is_numeric($permissions)) return Permission::findById((int) $permissions, $this->getDefaultGuardName());
+        if (is_string($permissions)) return Permission::findByName($permissions, $this->getDefaultGuardName());
+        if (is_array($permissions)) return collect(array_map(fn ($p) => $this->getStoredPermission($p), $permissions));
+        return $permissions;
+    }
+
+    protected function collectPermissions(...$permissions): array
+    {
+        $ids = [];
+        foreach (spatie_flatten($permissions) as $permission) {
+            $permission = $this->getStoredPermission($permission);
+            if (!in_array($permission->getKey(), $ids)) {
+                $this->ensureModelSharesGuard($permission);
+                $ids[] = $permission->getKey();
+            }
+        }
+        return $ids;
+    }
+
+    protected function permissionNamesFor(array $ids): string
+    {
+        return spatie_describe(Permission::query()->whereIn('id', $ids)->get());
+    }
+
+    public function givePermissionTo(...$permissions): static
+    {
+        $registrar = app(PermissionRegistrar::class);
+        $registrar->quietly(function () use ($permissions) {
+            $ids = $this->collectPermissions($permissions);
+            $current = $this->permissions()->relatedIds();
+            $new = array_values(array_diff($ids, $current));
+            if ($new) $this->permissions()->attach($new);
+            $this->unsetRelation('permissions');
+            $table = $this->permissions()->getTable();
+            lab_trace('givePermissionTo: ' . spatie_who($this) . ' gets ' . $this->permissionNamesFor($ids)
+                . ($new ? ' → ' . count($new) . " new row(s) in $table" : " (already had them, nothing inserted into $table)"), 'step');
+        });
+        if ($this instanceof Role) $registrar->flushFrom("role '{$this->name}' givePermissionTo()");
+        return $this;
+    }
+
+    public function syncPermissions(...$permissions): static
+    {
+        $registrar = app(PermissionRegistrar::class);
+        $registrar->quietly(function () use ($permissions) {
+            $ids = $this->collectPermissions($permissions);
+            $this->permissions()->detach();
+            if ($ids) $this->permissions()->attach($ids);
+            $this->unsetRelation('permissions');
+            lab_trace('syncPermissions: ' . spatie_who($this) . ' now has exactly ' . ($ids ? $this->permissionNamesFor($ids) : 'no permissions') . ' (old rows in ' . $this->permissions()->getTable() . ' deleted, new ones inserted)', 'step');
+        });
+        if ($this instanceof Role) $registrar->flushFrom("role '{$this->name}' syncPermissions()");
+        return $this;
+    }
+
+    public function revokePermissionTo($permission): static
+    {
+        $registrar = app(PermissionRegistrar::class);
+        $registrar->quietly(function () use ($permission) {
+            $stored = $this->getStoredPermission($permission);
+            $this->permissions()->detach($stored);
+            $this->unsetRelation('permissions');
+            lab_trace('revokePermissionTo: ' . spatie_who($this) . ' loses ' . spatie_describe($stored) . ' → row deleted from ' . $this->permissions()->getTable(), 'step');
+        });
+        if ($this instanceof Role) $registrar->flushFrom("role '{$this->name}' revokePermissionTo()");
+        return $this;
+    }
+
+    /** Direct OR via a role. Unknown permission name → PermissionDoesNotExist. */
+    public function hasPermissionTo($permission, $guardName = null): bool
+    {
+        $permission = $this->filterPermission($permission, $guardName);
+        $who = spatie_who($this);
+        if ($this->hasDirectPermissionModel($permission)) {
+            lab_trace("hasPermissionTo: $who has '{$permission->name}' directly (row in model_has_permissions)", 'ok');
+            return true;
+        }
+        if (!($this instanceof Role) && !($this instanceof Permission)) {
+            $via = $this->rolesIntersecting($permission->roles);
+            if ($via->isNotEmpty()) {
+                lab_trace("hasPermissionTo: $who has '{$permission->name}' via role '" . $via->first()->name . "' (model_has_roles → role_has_permissions)", 'ok');
+                return true;
+            }
+            $holders = $permission->roles->isEmpty() ? 'no role has it' : 'the cache says it belongs to roles ' . spatie_names($permission->roles);
+            lab_trace("hasPermissionTo: $who does NOT have '{$permission->name}' (not direct; $who's roles are " . spatie_names($this->roles) . "; $holders)", 'deny');
+            $this->spatieStaleHint($permission);
+            return false;
+        }
+        lab_trace("hasPermissionTo: $who does NOT have '{$permission->name}'", 'deny');
+        return false;
+    }
+
+    /** Lab-only teaching aid: compare the cached roles of a permission with the real table (no trace, no query log). */
+    protected function spatieStaleHint($permission): void
+    {
+        $saved = [DB::$traceQueries, DB::$logging, DB::$listeners];
+        DB::$traceQueries = false; DB::$logging = false; DB::$listeners = [];
+        try {
+            $inDb = DB::table('role_has_permissions')->where('permission_id', $permission->getKey())->pluck('role_id')->all();
+        } finally {
+            [DB::$traceQueries, DB::$logging, DB::$listeners] = $saved;
+        }
+        $cached = $permission->roles->map(fn ($r) => $r->getKey())->all();
+        $mine = $this->roles->map(fn ($r) => $r->getKey())->all();
+        $missing = array_values(array_intersect(array_diff($inDb, $cached), $mine));
+        if ($missing) {
+            $names = $this->roles->filter(fn ($r) => in_array($r->getKey(), $missing))->map(fn ($r) => $r->name)->implode(', ');
+            lab_trace("⚠ (lab hint) STALE CACHE: role_has_permissions in the database DOES link '{$permission->name}' to $names, but the cached copy predates that row. Nothing flushed the cache: call forgetCachedPermissions().", 'deny');
+        }
+    }
+
+    /** Same as hasPermissionTo() but returns false for an unknown permission instead of throwing. */
+    public function checkPermissionTo($permission, $guardName = null): bool
+    {
+        try {
+            return $this->hasPermissionTo($permission, $guardName);
+        } catch (PermissionDoesNotExist $e) {
+            lab_trace('checkPermissionTo(' . spatie_describe($permission) . '): there is no permission with that name → false (no exception)', 'info');
+            return false;
+        }
+    }
+
+    public function hasAnyPermission(...$permissions): bool
+    {
+        foreach (spatie_flatten($permissions) as $permission) if ($this->checkPermissionTo($permission)) return true;
+        return false;
+    }
+
+    public function hasAllPermissions(...$permissions): bool
+    {
+        foreach (spatie_flatten($permissions) as $permission) if (!$this->checkPermissionTo($permission)) return false;
+        return true;
+    }
+
+    public function hasDirectPermission($permission): bool
+    {
+        $permission = $this->filterPermission($permission);
+        return $this->hasDirectPermissionModel($permission);
+    }
+
+    protected function hasDirectPermissionModel($permission): bool
+    {
+        return $this->permissions->contains(fn ($p) => $p->getKey() == $permission->getKey());
+    }
+
+    public function hasAllDirectPermissions(...$permissions): bool
+    {
+        foreach (spatie_flatten($permissions) as $p) if (!$this->hasDirectPermission($p)) return false;
+        return true;
+    }
+
+    public function hasAnyDirectPermission(...$permissions): bool
+    {
+        foreach (spatie_flatten($permissions) as $p) if ($this->hasDirectPermission($p)) return true;
+        return false;
+    }
+
+    public function getDirectPermissions(): Collection { return $this->permissions; }
+
+    public function getPermissionsViaRoles(): Collection
+    {
+        if ($this instanceof Role || $this instanceof Permission) return collect();
+        return $this->roles->flatMap(fn ($role) => $role->permissions->all())->unique()->sortBy('id')->values();
+    }
+
+    public function getAllPermissions(): Collection
+    {
+        $permissions = $this->permissions;
+        if (!($this instanceof Permission)) $permissions = $permissions->merge($this->getPermissionsViaRoles());
+        return $permissions->unique()->sortBy('id')->values();
+    }
+
+    /** Names of the DIRECT permissions (like the real package). */
+    public function getPermissionNames(): Collection { return $this->permissions->pluck('name'); }
+
+    public function forgetCachedPermissions(): void { app(PermissionRegistrar::class)->forgetCachedPermissions(); }
+}
+
+/* ------------------------------------------------------------- HasRoles */
+
+trait HasRoles
+{
+    use HasPermissions;
+
+    public static function bootHasRoles(): void
+    {
+        static::deleting(function ($model) {
+            $model->roles()->detach();
+            if ($model instanceof Permission) $model->users()->detach();
+        });
+    }
+
+    /** model_has_roles (model_type = this class, e.g. App\Models\User). */
+    public function roles(): BelongsToMany
+    {
+        return $this->morphToMany(Role::class, 'model', 'model_has_roles', 'model_id', 'role_id');
+    }
+
+    public function getStoredRole($role)
+    {
+        if (is_numeric($role)) return Role::findById((int) $role, $this->getDefaultGuardName());
+        if (is_string($role)) return Role::findByName($role, $this->getDefaultGuardName());
+        return $role;
+    }
+
+    protected function collectRoles(...$roles): array
+    {
+        $ids = [];
+        foreach (spatie_flatten($roles) as $role) {
+            $role = $this->getStoredRole($role);
+            if (!in_array($role->getKey(), $ids)) {
+                $this->ensureModelSharesGuard($role);
+                $ids[] = $role->getKey();
+            }
+        }
+        return $ids;
+    }
+
+    public function assignRole(...$roles): static
+    {
+        $registrar = app(PermissionRegistrar::class);
+        $registrar->quietly(function () use ($roles) {
+            $ids = $this->collectRoles($roles);
+            $current = $this->roles()->relatedIds();
+            $new = array_values(array_diff($ids, $current));
+            if ($new) $this->roles()->attach($new);
+            $this->unsetRelation('roles');
+            $table = $this->roles()->getTable();
+            $names = spatie_describe(Role::query()->whereIn('id', $ids)->get());
+            $detail = $this instanceof Permission ? '' : ' (model_type=' . $this->getMorphClass() . ', model_id=' . $this->getKey() . ')';
+            lab_trace('assignRole: ' . spatie_who($this) . " gets $names"
+                . ($new ? ' → ' . count($new) . " new row(s) in $table$detail" : " (already had it, nothing inserted into $table)"), 'step');
+        });
+        if ($this instanceof Permission) $registrar->flushFrom("permission '{$this->name}' assignRole()");
+        return $this;
+    }
+
+    public function removeRole(...$role): static
+    {
+        $registrar = app(PermissionRegistrar::class);
+        $registrar->quietly(function () use ($role) {
+            $ids = $this->collectRoles($role);
+            $this->roles()->detach($ids);
+            $this->unsetRelation('roles');
+            lab_trace('removeRole: ' . spatie_who($this) . ' loses ' . spatie_describe(Role::query()->whereIn('id', $ids)->get()) . ' → row deleted from ' . $this->roles()->getTable(), 'step');
+        });
+        if ($this instanceof Permission) $registrar->flushFrom("permission '{$this->name}' removeRole()");
+        return $this;
+    }
+
+    public function syncRoles(...$roles): static
+    {
+        $registrar = app(PermissionRegistrar::class);
+        $registrar->quietly(function () use ($roles) {
+            $ids = $this->collectRoles($roles);
+            $this->roles()->detach();
+            if ($ids) $this->roles()->attach($ids);
+            $this->unsetRelation('roles');
+            lab_trace('syncRoles: ' . spatie_who($this) . ' now has exactly ' . ($ids ? spatie_describe(Role::query()->whereIn('id', $ids)->get()) : 'no roles') . ' (all old rows in ' . $this->roles()->getTable() . ' deleted, new ones inserted)', 'step');
+        });
+        if ($this instanceof Permission) $registrar->flushFrom("permission '{$this->name}' syncRoles()");
+        return $this;
+    }
+
+    /** Roles of this model that are also in $roles (a collection of Role models). */
+    protected function rolesIntersecting($roles): Collection
+    {
+        $keys = collect($roles)->map(fn ($r) => $r->getKey())->all();
+        return $this->roles->filter(fn ($r) => in_array($r->getKey(), $keys))->values();
+    }
+
+    /** The actual matching, without tracing (hasRole/hasAnyRole/... add the trace line). */
+    protected function matchesRole($roles, ?string $guard = null): bool
+    {
+        $roles = spatie_pipe($roles);
+        $mine = $guard ? $this->roles->filter(fn ($r) => $r->guard_name === $guard) : $this->roles;
+        if (is_string($roles)) return $mine->contains(fn ($r) => $r->name === $roles);
+        if (is_int($roles)) return $mine->contains(fn ($r) => $r->getKey() == $roles);
+        if ($roles instanceof Role) return $mine->contains(fn ($r) => $r->getKey() == $roles->getKey());
+        if (is_array($roles)) { foreach ($roles as $role) if ($this->matchesRole($role, $guard)) return true; return false; }
+        if ($roles instanceof Collection) return $this->rolesIntersecting($roles)->isNotEmpty();
+        throw new \TypeError('Unsupported type for $roles parameter to hasRole().');
+    }
+
+    protected function traceRoleCheck(string $method, $roles, bool $result): bool
+    {
+        lab_trace("$method(" . spatie_describe($roles) . '): ' . spatie_who($this) . "'s roles are " . spatie_names($this->roles) . ' → ' . ($result ? 'true' : 'false'), $result ? 'ok' : 'deny');
+        return $result;
+    }
+
+    public function hasRole($roles, ?string $guard = null): bool
+    {
+        return $this->traceRoleCheck('hasRole', $roles, $this->matchesRole($roles, $guard));
+    }
+
+    public function hasAnyRole(...$roles): bool
+    {
+        $roles = spatie_flatten(array_map('spatie_pipe', $roles));
+        return $this->traceRoleCheck('hasAnyRole', $roles, $this->matchesRole($roles));
+    }
+
+    public function hasAllRoles($roles, ?string $guard = null): bool
+    {
+        $list = spatie_flatten(spatie_pipe($roles));
+        $names = $this->roles->pluck('name')->all();
+        $ok = true;
+        foreach ($list as $role) {
+            $name = $role instanceof Role ? $role->name : (is_int($role) ? Role::findById($role)->name : $role);
+            if (!in_array($name, $names, true)) { $ok = false; break; }
+        }
+        return $this->traceRoleCheck('hasAllRoles', $list, $ok);
+    }
+
+    public function hasExactRoles($roles, ?string $guard = null): bool
+    {
+        $list = spatie_flatten(spatie_pipe($roles));
+        $wanted = array_map(fn ($r) => $r instanceof Role ? $r->name : $r, $list);
+        $names = $this->roles->pluck('name')->all();
+        $ok = count($names) === count(array_unique($wanted)) && !array_diff($wanted, $names);
+        return $this->traceRoleCheck('hasExactRoles', $list, $ok);
+    }
+
+    public function getRoleNames(): Collection { return $this->roles->pluck('name'); }
+
+    /* ---- local scopes: User::role('writer')->get(), User::permission('edit articles')->get() ---- */
+
+    protected function spatieRoleIds($roles, $guard = null): array
+    {
+        $ids = [];
+        foreach (spatie_flatten(spatie_pipe($roles)) as $role) {
+            if (!$role instanceof Role) $role = is_int($role) ? Role::findById($role, $guard ?: $this->getDefaultGuardName()) : Role::findByName($role, $guard ?: $this->getDefaultGuardName());
+            $ids[] = $role->getKey();
+        }
+        return $ids;
+    }
+
+    protected function spatieModelIdsWithRoles(array $roleIds): array
+    {
+        return DB::table('model_has_roles')->where('model_type', $this->getMorphClass())->whereIn('role_id', $roleIds)->pluck('model_id')->unique()->values()->all();
+    }
+
+    public function scopeRole($query, $roles, $guard = null, $without = false)
+    {
+        $ids = $this->spatieModelIdsWithRoles($this->spatieRoleIds($roles, $guard));
+        return $without ? $query->whereNotIn($this->getKeyName(), $ids) : $query->whereIn($this->getKeyName(), $ids);
+    }
+
+    public function scopeWithoutRole($query, $roles, $guard = null)
+    {
+        return $this->scopeRole($query, $roles, $guard, true);
+    }
+
+    public function scopePermission($query, $permissions, $without = false)
+    {
+        $models = [];
+        foreach (spatie_flatten(spatie_pipe($permissions)) as $p) $models[] = $p instanceof Permission ? $p : (is_int($p) ? Permission::findById($p, $this->getDefaultGuardName()) : Permission::findByName($p, $this->getDefaultGuardName()));
+        $permIds = array_map(fn ($p) => $p->getKey(), $models);
+        $roleIds = [];
+        foreach ($models as $p) foreach ($p->roles as $r) $roleIds[] = $r->getKey();
+        $direct = DB::table('model_has_permissions')->where('model_type', $this->getMorphClass())->whereIn('permission_id', $permIds)->pluck('model_id')->all();
+        $ids = array_values(array_unique(array_merge($direct, $roleIds ? $this->spatieModelIdsWithRoles($roleIds) : [])));
+        return $without ? $query->whereNotIn($this->getKeyName(), $ids) : $query->whereIn($this->getKeyName(), $ids);
+    }
+
+    public function scopeWithoutPermission($query, $permissions)
+    {
+        return $this->scopePermission($query, $permissions, true);
+    }
+}
+
+/* ---------------------------------------------------------------- models */
+
+interface SpatieRoleContract {}
+interface SpatiePermissionContract {}
+
+function spatie_user_class(): string
+{
+    $class = config('auth.providers.users.model', 'User');
+    if (class_exists($class)) return $class;
+    if (class_exists('App\Models\User')) return 'App\Models\User';
+    return 'User';
+}
+
+class Permission extends Model implements SpatiePermissionContract
+{
+    use HasRoles;
+    protected $guarded = [];
+
+    protected static function booted(): void
+    {
+        static::saved(fn ($p) => app(PermissionRegistrar::class)->flushFrom("permission '{$p->name}' saved"));
+        static::deleted(fn ($p) => app(PermissionRegistrar::class)->flushFrom("permission '{$p->name}' deleted"));
+    }
+
+    public static function create(array $attributes = []): static
+    {
+        $attributes['guard_name'] ??= 'web';
+        return app(PermissionRegistrar::class)->quietly(function () use ($attributes) {
+            if (static::getPermission(['name' => $attributes['name'], 'guard_name' => $attributes['guard_name']])) {
+                throw PermissionAlreadyExists::create($attributes['name'], $attributes['guard_name']);
+            }
+            return static::query()->create($attributes);
+        });
+    }
+
+    /** role_has_permissions, seen from the permission. */
+    public function roles(): BelongsToMany
+    {
+        return $this->belongsToMany(Role::class, 'role_has_permissions', 'permission_id', 'role_id');
+    }
+
+    /** Users that have this permission DIRECTLY (model_has_permissions). */
+    public function users(): BelongsToMany
+    {
+        $class = spatie_user_class();
+        return (new BelongsToMany((new $class())->newQuery(), $this, 'model_has_permissions', 'permission_id', 'model_id'))->withPivotValue('model_type', (new $class())->getMorphClass());
+    }
+
+    protected static function getPermission(array $params = [])
+    {
+        return app(PermissionRegistrar::class)->getPermissions($params, true);
+    }
+
+    protected static function getPermissions(array $params = [], bool $onlyOne = false)
+    {
+        return app(PermissionRegistrar::class)->getPermissions($params, $onlyOne);
+    }
+
+    /** Looked up in the CACHED permission collection, not with a query. */
+    public static function findByName(string $name, ?string $guardName = null): static
+    {
+        $guardName ??= 'web';
+        $permission = static::getPermission(['name' => $name, 'guard_name' => $guardName]);
+        if (!$permission) throw PermissionDoesNotExist::create($name, $guardName);
+        return $permission;
+    }
+
+    public static function findById($id, ?string $guardName = null): static
+    {
+        $guardName ??= 'web';
+        $permission = static::getPermission(['id' => $id, 'guard_name' => $guardName]);
+        if (!$permission) throw PermissionDoesNotExist::withId($id, $guardName);
+        return $permission;
+    }
+
+    public static function findOrCreate(string $name, ?string $guardName = null): static
+    {
+        $guardName ??= 'web';
+        return app(PermissionRegistrar::class)->quietly(function () use ($name, $guardName) {
+            $permission = static::getPermission(['name' => $name, 'guard_name' => $guardName]);
+            return $permission ?? static::query()->create(['name' => $name, 'guard_name' => $guardName]);
+        });
+    }
+}
+
+class Role extends Model implements SpatieRoleContract
+{
+    use HasPermissions;
+    protected $guarded = [];
+
+    protected static function booted(): void
+    {
+        static::saved(fn ($r) => app(PermissionRegistrar::class)->flushFrom("role '{$r->name}' saved"));
+        static::deleted(fn ($r) => app(PermissionRegistrar::class)->flushFrom("role '{$r->name}' deleted"));
+    }
+
+    public static function create(array $attributes = []): static
+    {
+        $attributes['guard_name'] ??= 'web';
+        if (static::findByParam(['name' => $attributes['name'], 'guard_name' => $attributes['guard_name']])) {
+            throw RoleAlreadyExists::create($attributes['name'], $attributes['guard_name']);
+        }
+        return static::query()->create($attributes);
+    }
+
+    /** role_has_permissions, seen from the role. */
+    public function permissions(): BelongsToMany
+    {
+        return $this->belongsToMany(Permission::class, 'role_has_permissions', 'role_id', 'permission_id');
+    }
+
+    /** Users that have this role (model_has_roles). */
+    public function users(): BelongsToMany
+    {
+        $class = spatie_user_class();
+        return (new BelongsToMany((new $class())->newQuery(), $this, 'model_has_roles', 'role_id', 'model_id'))->withPivotValue('model_type', (new $class())->getMorphClass());
+    }
+
+    /** Roles are NOT cached: this is a normal query on the roles table. */
+    protected static function findByParam(array $params = [])
+    {
+        $query = static::query();
+        foreach ($params as $k => $v) $query->where($k, $v);
+        return $query->first();
+    }
+
+    public static function findByName(string $name, ?string $guardName = null): static
+    {
+        $guardName ??= 'web';
+        $role = static::findByParam(['name' => $name, 'guard_name' => $guardName]);
+        if (!$role) throw RoleDoesNotExist::named($name, $guardName);
+        return $role;
+    }
+
+    public static function findById($id, ?string $guardName = null): static
+    {
+        $guardName ??= 'web';
+        $role = static::findByParam(['id' => $id, 'guard_name' => $guardName]);
+        if (!$role) throw RoleDoesNotExist::withId($id, $guardName);
+        return $role;
+    }
+
+    public static function findOrCreate(string $name, ?string $guardName = null): static
+    {
+        $guardName ??= 'web';
+        return static::findByParam(['name' => $name, 'guard_name' => $guardName]) ?? static::query()->create(['name' => $name, 'guard_name' => $guardName]);
+    }
+
+    /** A role "has" a permission only through role_has_permissions. */
+    public function hasPermissionTo($permission, $guardName = null): bool
+    {
+        $permission = $this->filterPermission($permission, $guardName);
+        if (!$this->getGuardNames()->contains($permission->guard_name)) {
+            throw GuardDoesNotMatch::create($permission->guard_name, $this->getGuardNames());
+        }
+        $ok = $this->permissions->contains(fn ($p) => $p->getKey() == $permission->getKey());
+        lab_trace("Role hasPermissionTo: role '{$this->name}' " . ($ok ? 'has' : 'does NOT have') . " '{$permission->name}' (role_has_permissions)", $ok ? 'ok' : 'deny');
+        return $ok;
+    }
+}
+
+/* ------------------------------------------------------------ middleware */
+
+class RoleMiddleware
+{
+    public function handle(Request $request, \Closure $next, $role, $guard = null)
+    {
+        $user = Auth::guard($guard)->user();
+        if (!$user) throw UnauthorizedException::notLoggedIn();
+        if (!method_exists($user, 'hasAnyRole')) throw UnauthorizedException::missingTraitHasRoles($user);
+        $roles = is_array($role) ? $role : explode('|', $role);
+        lab_trace("RoleMiddleware: this route needs ANY of the roles [" . implode(', ', $roles) . ']', 'step');
+        if (!$user->hasAnyRole($roles)) throw UnauthorizedException::forRoles($roles);
+        return $next($request);
+    }
+
+    public static function using($role, $guard = null): string
+    {
+        $roleString = is_string($role) ? $role : implode('|', $role);
+        return static::class . ':' . ($guard === null ? $roleString : "$roleString,$guard");
+    }
+}
+
+class PermissionMiddleware
+{
+    public function handle(Request $request, \Closure $next, $permission, $guard = null)
+    {
+        $user = Auth::guard($guard)->user();
+        if (!$user) throw UnauthorizedException::notLoggedIn();
+        if (!method_exists($user, 'hasAnyPermission')) throw UnauthorizedException::missingTraitHasRoles($user);
+        $permissions = is_array($permission) ? $permission : explode('|', $permission);
+        lab_trace("PermissionMiddleware: this route needs ANY of [" . implode(', ', $permissions) . '] → asks $user->canAny(), i.e. the Gate', 'step');
+        if (!$user->canAny($permissions)) throw UnauthorizedException::forPermissions($permissions);
+        return $next($request);
+    }
+
+    public static function using($permission, $guard = null): string
+    {
+        $s = is_string($permission) ? $permission : implode('|', $permission);
+        return static::class . ':' . ($guard === null ? $s : "$s,$guard");
+    }
+}
+
+class RoleOrPermissionMiddleware
+{
+    public function handle(Request $request, \Closure $next, $roleOrPermission, $guard = null)
+    {
+        $user = Auth::guard($guard)->user();
+        if (!$user) throw UnauthorizedException::notLoggedIn();
+        if (!method_exists($user, 'hasAnyRole') || !method_exists($user, 'hasAnyPermission')) throw UnauthorizedException::missingTraitHasRoles($user);
+        $items = is_array($roleOrPermission) ? $roleOrPermission : explode('|', $roleOrPermission);
+        lab_trace('RoleOrPermissionMiddleware: this route needs ANY role or permission of [' . implode(', ', $items) . ']', 'step');
+        if (!$user->canAny($items) && !$user->hasAnyRole($items)) throw UnauthorizedException::forRolesOrPermissions($items);
+        return $next($request);
+    }
+
+    public static function using($roleOrPermission, $guard = null): string
+    {
+        $s = is_string($roleOrPermission) ? $roleOrPermission : implode('|', $roleOrPermission);
+        return static::class . ':' . ($guard === null ? $s : "$s,$guard");
+    }
+}
+
+/* ------------------------------------------------- service provider bits */
+
+class PermissionServiceProvider
+{
+    /** What every @role / @hasanyrole / ... directive compiles to. */
+    public static function bladeMethodWrapper($method, $role, $guard = null): bool
+    {
+        return auth($guard)->check() && auth($guard)->user()->{$method}($role);
+    }
+
+    public static function registerBladeExtensions(): void
+    {
+        $w = '\Spatie\Permission\PermissionServiceProvider::bladeMethodWrapper';
+        Blade::directive('role', fn ($args) => "<?php if($w('hasRole', $args)): ?>");
+        Blade::directive('elserole', fn ($args) => "<?php elseif($w('hasRole', $args)): ?>");
+        Blade::directive('endrole', fn () => '<?php endif; ?>');
+        Blade::directive('hasrole', fn ($args) => "<?php if($w('hasRole', $args)): ?>");
+        Blade::directive('endhasrole', fn () => '<?php endif; ?>');
+        Blade::directive('hasanyrole', fn ($args) => "<?php if($w('hasAnyRole', $args)): ?>");
+        Blade::directive('endhasanyrole', fn () => '<?php endif; ?>');
+        Blade::directive('hasallroles', fn ($args) => "<?php if($w('hasAllRoles', $args)): ?>");
+        Blade::directive('endhasallroles', fn () => '<?php endif; ?>');
+        Blade::directive('unlessrole', fn ($args) => "<?php if(! $w('hasRole', $args)): ?>");
+        Blade::directive('endunlessrole', fn () => '<?php endif; ?>');
+        Blade::directive('hasexactroles', fn ($args) => "<?php if($w('hasExactRoles', $args)): ?>");
+        Blade::directive('endhasexactroles', fn () => '<?php endif; ?>');
+        Blade::directive('haspermission', fn ($args) => "<?php if($w('checkPermissionTo', $args)): ?>");
+        Blade::directive('endhaspermission', fn () => '<?php endif; ?>');
+    }
+}
+
+/* Laravel's database seeder base class (not in Laravel Lite yet). */
+if (!class_exists('Seeder') && !class_exists('Illuminate\Database\Seeder')) {
+    abstract class Seeder
+    {
+        public function call($class, bool $silent = false, array $parameters = []): static
+        {
+            foreach ((array) $class as $c) app($c)->__invoke($parameters);
+            return $this;
+        }
+        public function __invoke(array $parameters = [])
+        {
+            lab_trace('Seeding: ' . static::class, 'event');
+            return app()->call([$this, 'run'], $parameters);
+        }
+    }
+    class_alias('Seeder', 'Illuminate\Database\Seeder');
+}
+
+/* Boot, like PermissionServiceProvider::boot() in a real app. */
+app(PermissionRegistrar::class)->registerPermissions();
+PermissionServiceProvider::registerBladeExtensions();
+/* In a real Laravel 11+ app YOU register these in bootstrap/app.php; the lab does it for you. */
+Router::instance()
+    ->aliasMiddleware('role', RoleMiddleware::class)
+    ->aliasMiddleware('permission', PermissionMiddleware::class)
+    ->aliasMiddleware('role_or_permission', RoleOrPermissionMiddleware::class);
+
+/* Show the permission cache next to the database tables. */
+lab_on_finish(function () {
+    $data = app(CacheStore::class)->get(PermissionRegistrar::$cacheKey);
+    if (!is_array($data) || !isset($GLOBALS['__lab_panels']['tables'])) return;
+    $roleNames = [];
+    foreach ($data['roles'] as $r) $roleNames[$r['id']] = $r['name'];
+    $rows = [];
+    foreach ($data['permissions'] as $p) {
+        $rows[] = ['id' => $p['id'], 'name' => $p['name'], 'guard_name' => $p['guard_name'], 'roles (cached)' => implode(', ', array_map(fn ($id) => $roleNames[$id] ?? "#$id", $p['roles']))];
+    }
+    $GLOBALS['__lab_panels']['tables']["Cache store (not the DB): '" . PermissionRegistrar::$cacheKey . "'"] = [
+        'cached permissions' => ['columns' => ['id', 'name', 'guard_name', 'roles (cached)'], 'rows' => $rows],
+    ];
+});
+
+/* -------- Real package class names, so `use Spatie\Permission\...;` works -------- */
+foreach ([
+    'Spatie\Permission\Models\Role' => 'Role',
+    'Spatie\Permission\Models\Permission' => 'Permission',
+    'Spatie\Permission\Contracts\Role' => 'SpatieRoleContract',
+    'Spatie\Permission\Contracts\Permission' => 'SpatiePermissionContract',
+    'Spatie\Permission\Traits\HasRoles' => 'HasRoles',
+    'Spatie\Permission\Traits\HasPermissions' => 'HasPermissions',
+    'Spatie\Permission\PermissionRegistrar' => 'PermissionRegistrar',
+    'Spatie\Permission\PermissionServiceProvider' => 'PermissionServiceProvider',
+    'Spatie\Permission\Middleware\RoleMiddleware' => 'RoleMiddleware',
+    'Spatie\Permission\Middleware\PermissionMiddleware' => 'PermissionMiddleware',
+    'Spatie\Permission\Middleware\RoleOrPermissionMiddleware' => 'RoleOrPermissionMiddleware',
+    'Spatie\Permission\Exceptions\PermissionDoesNotExist' => 'PermissionDoesNotExist',
+    'Spatie\Permission\Exceptions\RoleDoesNotExist' => 'RoleDoesNotExist',
+    'Spatie\Permission\Exceptions\PermissionAlreadyExists' => 'PermissionAlreadyExists',
+    'Spatie\Permission\Exceptions\RoleAlreadyExists' => 'RoleAlreadyExists',
+    'Spatie\Permission\Exceptions\GuardDoesNotMatch' => 'GuardDoesNotMatch',
+    'Spatie\Permission\Exceptions\UnauthorizedException' => 'UnauthorizedException',
+] as $__alias => $__class) { class_alias($__class, $__alias); }
+unset($__alias, $__class);

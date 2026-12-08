@@ -1,0 +1,2449 @@
+<?php
+/* =====================================================================
+   Laravel Lite: a small, readable re-implementation of the parts of
+   Laravel the lab needs. The public API mirrors real Laravel, so the
+   code you write here is the code you write in a real app.
+   Storage is in memory; every run starts from an empty database.
+   ===================================================================== */
+
+/* ------------------------------------------------------------ helpers */
+
+function class_basename($class): string
+{
+    $class = is_object($class) ? get_class($class) : $class;
+    return basename(str_replace('\\', '/', $class));
+}
+
+function lab_snake(string $value): string
+{
+    return strtolower(preg_replace('/(?<!^)[A-Z]/', '_$0', $value));
+}
+
+function lab_plural(string $word): string
+{
+    if (preg_match('/(s|x|z|ch|sh)$/', $word)) return $word . 'es';
+    if (preg_match('/[^aeiou]y$/', $word)) return substr($word, 0, -1) . 'ies';
+    return $word . 's';
+}
+
+function value($value, ...$args) { return $value instanceof \Closure ? $value(...$args) : $value; }
+
+function tap($value, ?callable $callback = null) { if ($callback) $callback($value); return $value; }
+
+function e($value): string
+{
+    if (is_object($value) && method_exists($value, 'toHtml')) return $value->toHtml();
+    if (is_bool($value)) $value = $value ? '1' : '';
+    return htmlspecialchars((string) ($value ?? ''), ENT_QUOTES, 'UTF-8', true);
+}
+
+function data_get($target, $key, $default = null)
+{
+    if ($key === null) return $target;
+    foreach (explode('.', (string) $key) as $segment) {
+        if (is_array($target) && array_key_exists($segment, $target)) $target = $target[$segment];
+        elseif ($target instanceof \ArrayAccess && isset($target[$segment])) $target = $target[$segment];
+        elseif (is_object($target) && isset($target->{$segment})) $target = $target->{$segment};
+        else return value($default);
+    }
+    return $target;
+}
+
+function now(): string { return date('Y-m-d H:i:s'); }
+
+class Str
+{
+    public static function slug(string $s, string $sep = '-'): string { return trim(preg_replace('/[^a-z0-9]+/', $sep, strtolower($s)), $sep); }
+    public static function lower(string $s): string { return strtolower($s); }
+    public static function upper(string $s): string { return strtoupper($s); }
+    public static function title(string $s): string { return ucwords(strtolower($s)); }
+    public static function snake(string $s): string { return lab_snake($s); }
+    public static function studly(string $s): string { return str_replace(' ', '', ucwords(str_replace(['-', '_'], ' ', $s))); }
+    public static function camel(string $s): string { return lcfirst(static::studly($s)); }
+    public static function plural(string $s): string { return lab_plural($s); }
+    public static function limit(string $s, int $n = 100, string $end = '...'): string { return strlen($s) <= $n ? $s : rtrim(substr($s, 0, $n)) . $end; }
+    public static function contains(string $h, $needles): bool { foreach ((array) $needles as $n) if ($n !== '' && str_contains($h, $n)) return true; return false; }
+    public static function startsWith(string $h, $needles): bool { foreach ((array) $needles as $n) if (str_starts_with($h, $n)) return true; return false; }
+    public static function endsWith(string $h, $needles): bool { foreach ((array) $needles as $n) if (str_ends_with($h, $n)) return true; return false; }
+    public static function random(int $length = 16): string { return substr(bin2hex(random_bytes($length)), 0, $length); }
+    public static function uuid(): string { $h = bin2hex(random_bytes(16)); return substr($h, 0, 8) . '-' . substr($h, 8, 4) . '-4' . substr($h, 13, 3) . '-a' . substr($h, 17, 3) . '-' . substr($h, 20, 12); }
+    public static function is(string $pattern, string $value): bool
+    {
+        $regex = '#^' . str_replace('\*', '.*', preg_quote($pattern, '#')) . '$#u';
+        return (bool) preg_match($regex, $value);
+    }
+}
+
+/* --------------------------------------------------------- Collection */
+
+function collect($items = []): Collection { return new Collection($items); }
+
+class Collection implements \ArrayAccess, \IteratorAggregate, \Countable, \JsonSerializable
+{
+    protected array $items;
+
+    public function __construct($items = [])
+    {
+        $this->items = $items instanceof Collection ? $items->all() : (is_array($items) ? $items : iterator_to_array($items));
+    }
+
+    public static function make($items = []): static { return new static($items); }
+
+    protected function valueRetriever($value): callable
+    {
+        if (is_callable($value) && !is_string($value)) return $value;
+        return fn ($item) => data_get($item, $value);
+    }
+
+    public function all(): array { return $this->items; }
+    public function toArray(): array { return array_map(fn ($v) => is_object($v) && method_exists($v, 'toArray') ? $v->toArray() : $v, $this->items); }
+    public function toJson(int $flags = 0): string { return json_encode($this->jsonSerialize(), $flags); }
+    public function jsonSerialize(): mixed { return $this->toArray(); }
+    public function count(): int { return count($this->items); }
+    public function getIterator(): \ArrayIterator { return new \ArrayIterator($this->items); }
+    public function offsetExists($k): bool { return isset($this->items[$k]); }
+    public function offsetGet($k): mixed { return $this->items[$k]; }
+    public function offsetSet($k, $v): void { if ($k === null) $this->items[] = $v; else $this->items[$k] = $v; }
+    public function offsetUnset($k): void { unset($this->items[$k]); }
+
+    public function map(callable $cb): static { $keys = array_keys($this->items); return new static(array_combine($keys, array_map($cb, $this->items, $keys))); }
+    public function mapWithKeys(callable $cb): static { $out = []; foreach ($this->items as $k => $v) foreach ($cb($v, $k) as $nk => $nv) $out[$nk] = $nv; return new static($out); }
+    public function filter(?callable $cb = null): static { return new static($cb ? array_filter($this->items, $cb, ARRAY_FILTER_USE_BOTH) : array_filter($this->items)); }
+    public function reject(callable $cb): static { return $this->filter(fn ($v, $k) => !$cb($v, $k)); }
+    public function each(callable $cb): static { foreach ($this->items as $k => $v) if ($cb($v, $k) === false) break; return $this; }
+    public function reduce(callable $cb, $initial = null) { return array_reduce($this->items, $cb, $initial); }
+    public function first(?callable $cb = null, $default = null) { foreach ($this->items as $k => $v) if (!$cb || $cb($v, $k)) return $v; return value($default); }
+    public function last(?callable $cb = null, $default = null) { return (new static(array_reverse($this->items, true)))->first($cb, $default); }
+    public function firstWhere($key, $op = null, $value = null) { return $this->where(...func_get_args())->first(); }
+    public function keys(): static { return new static(array_keys($this->items)); }
+    public function values(): static { return new static(array_values($this->items)); }
+    public function pluck($value, $key = null): static
+    {
+        $out = [];
+        foreach ($this->items as $item) {
+            $v = data_get($item, $value);
+            if ($key === null) $out[] = $v; else $out[data_get($item, $key)] = $v;
+        }
+        return new static($out);
+    }
+    public function where($key, $operator = null, $value = null): static
+    {
+        if (func_num_args() === 2) { $value = $operator; $operator = '='; }
+        return $this->filter(function ($item) use ($key, $operator, $value) {
+            $actual = data_get($item, $key);
+            return match ($operator) {
+                '=', '==' => $actual == $value, '===' => $actual === $value,
+                '!=', '<>' => $actual != $value, '!==' => $actual !== $value,
+                '<' => $actual < $value, '>' => $actual > $value, '<=' => $actual <= $value, '>=' => $actual >= $value,
+                default => $actual == $value,
+            };
+        });
+    }
+    public function whereIn($key, $values): static { $values = $values instanceof Collection ? $values->all() : $values; return $this->filter(fn ($i) => in_array(data_get($i, $key), $values)); }
+    public function whereNotIn($key, $values): static { $values = $values instanceof Collection ? $values->all() : $values; return $this->filter(fn ($i) => !in_array(data_get($i, $key), $values)); }
+    public function contains($key, $operator = null, $value = null): bool
+    {
+        if (func_num_args() === 1) {
+            if (is_callable($key) && !is_string($key)) return $this->first($key) !== null;
+            foreach ($this->items as $item) { if ($item instanceof Model && $key instanceof Model ? $item->is($key) : $item == $key) return true; }
+            return false;
+        }
+        return $this->where(...func_get_args())->isNotEmpty();
+    }
+    public function sum($cb = null) { $cb = $cb === null ? fn ($v) => $v : $this->valueRetriever($cb); return array_sum(array_map($cb, $this->items)); }
+    public function avg($cb = null) { return $this->count() ? $this->sum($cb) / $this->count() : null; }
+    public function max($cb = null) { $cb = $cb === null ? fn ($v) => $v : $this->valueRetriever($cb); return $this->items ? max(array_map($cb, $this->items)) : null; }
+    public function min($cb = null) { $cb = $cb === null ? fn ($v) => $v : $this->valueRetriever($cb); return $this->items ? min(array_map($cb, $this->items)) : null; }
+    public function sortBy($cb, bool $desc = false): static
+    {
+        $cb = $this->valueRetriever($cb); $items = $this->items;
+        uasort($items, fn ($a, $b) => $desc ? $cb($b) <=> $cb($a) : $cb($a) <=> $cb($b));
+        return new static($items);
+    }
+    public function sortByDesc($cb): static { return $this->sortBy($cb, true); }
+    public function sort(?callable $cb = null): static { $items = $this->items; $cb ? uasort($items, $cb) : asort($items); return new static($items); }
+    public function groupBy($key): static
+    {
+        $cb = $this->valueRetriever($key); $out = [];
+        foreach ($this->items as $item) $out[$cb($item)][] = $item;
+        return (new static($out))->map(fn ($g) => new static($g));
+    }
+    public function keyBy($key): static { $cb = $this->valueRetriever($key); $out = []; foreach ($this->items as $i) $out[$cb($i)] = $i; return new static($out); }
+    public function unique($key = null): static
+    {
+        $seen = []; $cb = $key === null ? fn ($v) => $v instanceof Model ? $v->getKey() : $v : $this->valueRetriever($key);
+        return $this->filter(function ($v) use (&$seen, $cb) { $id = $cb($v); $sig = is_scalar($id) ? $id : serialize($id); if (in_array($sig, $seen, true)) return false; $seen[] = $sig; return true; });
+    }
+    public function take(int $n): static { return new static($n < 0 ? array_slice($this->items, $n, null, true) : array_slice($this->items, 0, $n, true)); }
+    public function skip(int $n): static { return new static(array_slice($this->items, $n, null, true)); }
+    public function chunk(int $size): static { return (new static(array_chunk($this->items, $size, true)))->map(fn ($c) => new static($c)); }
+    public function merge($items): static { return new static(array_merge($this->items, $items instanceof Collection ? $items->all() : $items)); }
+    public function push(...$values): static { foreach ($values as $v) $this->items[] = $v; return $this; }
+    public function put($key, $value): static { $this->items[$key] = $value; return $this; }
+    public function get($key, $default = null) { return array_key_exists($key, $this->items) ? $this->items[$key] : value($default); }
+    public function has($key): bool { return array_key_exists($key, $this->items); }
+    public function flatten(): static { $out = []; array_walk_recursive($this->items, function ($v) use (&$out) { $out[] = $v; }); return new static($out); }
+    public function flatMap(callable $cb): static { return $this->map($cb)->collapse(); }
+    public function collapse(): static { $out = []; foreach ($this->items as $v) $out = array_merge($out, $v instanceof Collection ? $v->all() : (array) $v); return new static($out); }
+    public function implode($glue, $sep = null): string
+    {
+        if ($sep !== null) return implode($sep, $this->pluck($glue)->all());
+        return implode($glue, $this->items);
+    }
+    public function join(string $glue): string { return implode($glue, $this->items); }
+    public function isEmpty(): bool { return empty($this->items); }
+    public function isNotEmpty(): bool { return !empty($this->items); }
+    public function only($keys): static { return new static(array_intersect_key($this->items, array_flip((array) $keys))); }
+    public function except($keys): static { return new static(array_diff_key($this->items, array_flip((array) $keys))); }
+    public function diff($items): static { return new static(array_diff($this->items, $items instanceof Collection ? $items->all() : $items)); }
+    public function intersect($items): static { return new static(array_intersect($this->items, $items instanceof Collection ? $items->all() : $items)); }
+    public function reverse(): static { return new static(array_reverse($this->items, true)); }
+    public function search($value) { return array_search($value, $this->items); }
+    public function pipe(callable $cb) { return $cb($this); }
+    public function when($condition, callable $cb): static { return value($condition) ? ($cb($this, $condition) ?? $this) : $this; }
+    public function tap(callable $cb): static { $cb($this); return $this; }
+    public function dump(): static { dump($this->toArray()); return $this; }
+    public function modelKeys(): array { return array_map(fn ($m) => $m->getKey(), array_values($this->items)); }
+    public function labDump(int $depth = 0): string { return 'Collection ' . lab_export($this->toArray(), $depth); }
+
+    /* Higher-order proxies: $users->map->name, $users->each->delete() */
+    public function __get($method)
+    {
+        return new class($this, $method) {
+            public function __construct(private Collection $c, private string $m) {}
+            public function __get($prop) { return $this->c->{$this->m}(fn ($v) => data_get($v, $prop)); }
+            public function __call($name, $args) { return $this->c->{$this->m}(fn ($v) => $v->{$name}(...$args)); }
+        };
+    }
+}
+
+/* ---------------------------------------------------------- Container */
+
+class BindingResolutionException extends \Exception {}
+
+class Container implements \ArrayAccess
+{
+    protected static ?Container $instance = null;
+    protected array $bindings = [];
+    protected array $instances = [];
+    protected array $buildStack = [];
+    public static bool $trace = false;
+
+    public static function getInstance(): static { return static::$instance ??= new static(); }
+
+    public function bind(string $abstract, $concrete = null, bool $shared = false): void
+    {
+        unset($this->instances[$abstract]);
+        $this->bindings[$abstract] = ['concrete' => $concrete ?? $abstract, 'shared' => $shared];
+    }
+    public function singleton(string $abstract, $concrete = null): void { $this->bind($abstract, $concrete, true); }
+    public function scoped(string $abstract, $concrete = null): void { $this->singleton($abstract, $concrete); }
+    public function instance(string $abstract, $instance) { $this->instances[$abstract] = $instance; return $instance; }
+    public function bound(string $abstract): bool { return isset($this->bindings[$abstract]) || isset($this->instances[$abstract]); }
+    public function has(string $abstract): bool { return $this->bound($abstract); }
+    public function forgetInstance(string $abstract): void { unset($this->instances[$abstract]); }
+    public function getBindings(): array { return $this->bindings; }
+
+    public function make(string $abstract, array $parameters = [])
+    {
+        if (isset($this->instances[$abstract]) && !$parameters) {
+            if (static::$trace) lab_trace("container: make($abstract) → returned the shared instance", 'step');
+            return $this->instances[$abstract];
+        }
+        $binding = $this->bindings[$abstract] ?? null;
+        $concrete = $binding['concrete'] ?? $abstract;
+        if ($concrete instanceof \Closure) {
+            if (static::$trace) lab_trace("container: make($abstract) → ran the closure you bound", 'step');
+            $object = $concrete($this, $parameters);
+        } elseif ($concrete !== $abstract) {
+            if (static::$trace) lab_trace("container: make($abstract) → bound to $concrete", 'step');
+            $object = $this->make($concrete, $parameters);
+        } else {
+            $object = $this->build($concrete, $parameters);
+        }
+        if (!empty($binding['shared'])) $this->instances[$abstract] = $object;
+        return $object;
+    }
+
+    public function build(string $class, array $parameters = [])
+    {
+        if (!class_exists($class)) {
+            if (interface_exists($class)) throw new BindingResolutionException("Target [$class] is not instantiable. Bind it to a concrete class first: app()->bind($class::class, SomeClass::class)");
+            throw new BindingResolutionException("Target class [$class] does not exist.");
+        }
+        $ref = new \ReflectionClass($class);
+        if (!$ref->isInstantiable()) throw new BindingResolutionException("Target [$class] is not instantiable.");
+        $ctor = $ref->getConstructor();
+        if (!$ctor) {
+            if (static::$trace) lab_trace("container: new $class() (no constructor)", 'step');
+            return new $class();
+        }
+        $this->buildStack[] = $class;
+        $deps = $this->resolveParameters($ctor->getParameters(), $parameters, $class);
+        array_pop($this->buildStack);
+        if (static::$trace) {
+            $names = array_map(fn ($d) => is_object($d) ? class_basename($d) : var_export($d, true), $deps);
+            lab_trace("container: new $class(" . implode(', ', $names) . ')' . ($names ? ' (autowired by reading the constructor types)' : ''), 'step');
+        }
+        return $ref->newInstanceArgs($deps);
+    }
+
+    public function resolveParameters(array $params, array $given, string $context, array $extra = []): array
+    {
+        $deps = [];
+        foreach ($params as $p) {
+            $name = $p->getName();
+            $type = $p->getType();
+            $typeName = $type instanceof \ReflectionNamedType && !$type->isBuiltin() ? $type->getName() : null;
+            if (array_key_exists($name, $given)) { $deps[] = $given[$name]; continue; }
+            if ($typeName) {
+                foreach ($extra as $e) if ($e instanceof $typeName) { $deps[] = $e; continue 2; }
+                $deps[] = $this->make($typeName); continue;
+            }
+            if ($p->isDefaultValueAvailable()) { $deps[] = $p->getDefaultValue(); continue; }
+            if ($p->isVariadic()) continue;
+            throw new BindingResolutionException("Unresolvable dependency resolving [\$$name] in $context");
+        }
+        return $deps;
+    }
+
+    public function call($callback, array $parameters = [], array $extra = [])
+    {
+        if (is_string($callback) && str_contains($callback, '@')) $callback = explode('@', $callback, 2);
+        if (is_array($callback) && is_string($callback[0])) $callback[0] = $this->make($callback[0]);
+        $ref = is_array($callback) ? new \ReflectionMethod($callback[0], $callback[1]) : new \ReflectionFunction(\Closure::fromCallable($callback));
+        return $callback(...$this->resolveParameters($ref->getParameters(), $parameters, 'callback', $extra));
+    }
+
+    public function offsetExists($k): bool { return $this->bound($k); }
+    public function offsetGet($k): mixed { return $this->make($k); }
+    public function offsetSet($k, $v): void { $this->bind($k, $v instanceof \Closure ? $v : fn () => $v); }
+    public function offsetUnset($k): void { unset($this->bindings[$k], $this->instances[$k]); }
+}
+
+function app(?string $abstract = null, array $parameters = [])
+{
+    return $abstract === null ? Container::getInstance() : Container::getInstance()->make($abstract, $parameters);
+}
+function resolve(string $abstract, array $parameters = []) { return app($abstract, $parameters); }
+
+/* ---------------------------------------------- Database (in memory) */
+
+class QueryException extends \Exception {}
+
+class DB
+{
+    /** databases[dbName][table] = ['columns' => [...], 'rows' => [id => row], 'next' => 1] */
+    public static array $databases = [];
+    /** config[connectionName] = ['database' => dbName] */
+    public static array $config = ['mysql' => ['database' => 'laravel']];
+    public static string $default = 'mysql';
+    public static array $queryLog = [];
+    public static bool $logging = false;
+    public static bool $traceQueries = false;
+    public static array $listeners = [];
+
+    public static function connection(?string $name = null): Connection
+    {
+        $name ??= static::$default;
+        if (!isset(static::$config[$name])) throw new \InvalidArgumentException("Database connection [$name] not configured.");
+        return new Connection($name, static::$config[$name]['database']);
+    }
+    public static function table(string $table): QueryBuilder { return static::connection()->table($table); }
+    public static function getDefaultConnection(): string { return static::$default; }
+    public static function setDefaultConnection(string $name): void { static::$default = $name; }
+    public static function purge(?string $name = null): void { /* connections are created on demand, nothing cached */ }
+    public static function enableQueryLog(): void { static::$logging = true; }
+    public static function getQueryLog(): array { return static::$queryLog; }
+    public static function flushQueryLog(): void { static::$queryLog = []; }
+    public static function listen(callable $cb): void { static::$listeners[] = $cb; }
+    public static function traceQueries(bool $on = true): void { static::$traceQueries = $on; }
+    public static function createDatabase(string $db): void { static::$databases[$db] ??= []; }
+    public static function dropDatabase(string $db): void { unset(static::$databases[$db]); }
+    public static function databaseExists(string $db): bool { return isset(static::$databases[$db]); }
+
+    public static function logQuery(string $connection, string $sql, array $bindings): void
+    {
+        $entry = ['query' => $sql, 'bindings' => $bindings, 'connection' => $connection];
+        if (static::$logging) static::$queryLog[] = $entry;
+        foreach (static::$listeners as $cb) $cb((object) array_merge($entry, ['sql' => $sql]));
+        if (static::$traceQueries) {
+            $db = static::$config[$connection]['database'] ?? '?';
+            $full = $sql;
+            foreach ($bindings as $b) $full = preg_replace('/\?/', is_string($b) ? "'" . $b . "'" : var_export($b, true), $full, 1);
+            lab_trace("[$db] $full", 'sql');
+        }
+    }
+
+    /** Snapshot for the Database panel. */
+    public static function dumpTables(): array
+    {
+        $out = [];
+        foreach (static::$databases as $db => $tables) {
+            $label = $db;
+            foreach (static::$config as $conn => $cfg) if ($cfg['database'] === $db) { $label = "$db  (connection: $conn)"; break; }
+            $out[$label] = [];
+            foreach ($tables as $name => $t) {
+                $out[$label][$name] = ['columns' => array_keys($t['columns']), 'rows' => array_values($t['rows'])];
+            }
+        }
+        return $out;
+    }
+}
+
+class Connection
+{
+    public function __construct(public string $name, public string $database) {}
+    public function table(string $table): QueryBuilder { return new QueryBuilder($this, $table); }
+    public function getName(): string { return $this->name; }
+    public function getDatabaseName(): string { return $this->database; }
+    public function &tableData(string $table): array
+    {
+        if (!isset(DB::$databases[$this->database])) throw new QueryException("SQLSTATE[HY000] [1049] Unknown database '{$this->database}'");
+        if (!isset(DB::$databases[$this->database][$table])) throw new QueryException("SQLSTATE[42S02]: Base table or view not found: 1146 Table '{$this->database}.$table' doesn't exist");
+        return DB::$databases[$this->database][$table];
+    }
+}
+
+class ColumnDefinition
+{
+    public function __construct(public array &$col) {}
+    public function nullable(bool $v = true): static { $this->col['nullable'] = $v; return $this; }
+    public function default($v): static { $this->col['default'] = $v; $this->col['hasDefault'] = true; return $this; }
+    public function unique(): static { $this->col['unique'] = true; return $this; }
+    public function constrained(?string $table = null): static { return $this; }
+    public function references($c): static { return $this; }
+    public function on($t): static { return $this; }
+    public function cascadeOnDelete(): static { return $this; }
+    public function onDelete($a): static { return $this; }
+    public function onUpdate($a): static { return $this; }
+    public function index(): static { return $this; }
+    public function primary(): static { $this->col['unique'] = true; return $this; }
+    public function unsigned(): static { return $this; }
+    public function comment($c): static { return $this; }
+    public function after($c): static { return $this; }
+}
+
+class Blueprint
+{
+    public array $columns = [];
+    public bool $increments = false;
+    public array $uniques = [];
+    public function __construct(public string $table) {}
+    protected function add(string $name, string $type): ColumnDefinition
+    {
+        $this->columns[$name] = ['type' => $type, 'nullable' => false, 'default' => null, 'hasDefault' => false, 'unique' => false];
+        return new ColumnDefinition($this->columns[$name]);
+    }
+    public function id(string $name = 'id'): ColumnDefinition { $this->increments = true; return $this->add($name, 'id'); }
+    public function increments(string $name): ColumnDefinition { return $this->id($name); }
+    public function bigIncrements(string $name): ColumnDefinition { return $this->id($name); }
+    public function uuid(string $name = 'uuid'): ColumnDefinition { return $this->add($name, 'string'); }
+    public function string(string $name, int $length = 255): ColumnDefinition { return $this->add($name, 'string'); }
+    public function text(string $name): ColumnDefinition { return $this->add($name, 'text'); }
+    public function longText(string $name): ColumnDefinition { return $this->add($name, 'text'); }
+    public function integer(string $name): ColumnDefinition { return $this->add($name, 'integer'); }
+    public function bigInteger(string $name): ColumnDefinition { return $this->add($name, 'integer'); }
+    public function unsignedBigInteger(string $name): ColumnDefinition { return $this->add($name, 'integer'); }
+    public function unsignedInteger(string $name): ColumnDefinition { return $this->add($name, 'integer'); }
+    public function decimal(string $name, int $t = 8, int $p = 2): ColumnDefinition { return $this->add($name, 'decimal'); }
+    public function float(string $name): ColumnDefinition { return $this->add($name, 'decimal'); }
+    public function boolean(string $name): ColumnDefinition { return $this->add($name, 'boolean'); }
+    public function json(string $name): ColumnDefinition { return $this->add($name, 'json'); }
+    public function date(string $name): ColumnDefinition { return $this->add($name, 'date'); }
+    public function timestamp(string $name): ColumnDefinition { return $this->add($name, 'timestamp'); }
+    public function dateTime(string $name): ColumnDefinition { return $this->add($name, 'timestamp'); }
+    public function foreignId(string $name): ColumnDefinition { return $this->add($name, 'integer'); }
+    public function foreignIdFor($model, ?string $column = null): ColumnDefinition { return $this->add($column ?? lab_snake(class_basename($model)) . '_id', 'integer'); }
+    public function rememberToken(): ColumnDefinition { return $this->add('remember_token', 'string')->nullable(); }
+    public function timestamps(): void { $this->add('created_at', 'timestamp')->nullable(); $this->add('updated_at', 'timestamp')->nullable(); }
+    public function softDeletes(): void { $this->add('deleted_at', 'timestamp')->nullable(); }
+    public function morphs(string $name): void { $this->add("{$name}_type", 'string'); $this->add("{$name}_id", 'integer'); }
+    public function unique($columns, ?string $name = null): void { $this->uniques[] = (array) $columns; }
+    public function primary($columns, ?string $name = null): void { $this->uniques[] = (array) $columns; }
+    public function index($columns, ?string $name = null): void {}
+    public function foreign($c): ColumnDefinition { $tmp = []; return new ColumnDefinition($tmp); }
+}
+
+class Schema
+{
+    protected static ?string $using = null;
+
+    public static function connection(string $name): SchemaBuilder { return new SchemaBuilder($name); }
+    public static function create(string $table, \Closure $cb): void { (new SchemaBuilder(DB::$default))->create($table, $cb); }
+    public static function hasTable(string $table): bool { return (new SchemaBuilder(DB::$default))->hasTable($table); }
+    public static function hasColumn(string $table, string $column): bool { return (new SchemaBuilder(DB::$default))->hasColumn($table, $column); }
+    public static function dropIfExists(string $table): void { (new SchemaBuilder(DB::$default))->dropIfExists($table); }
+    public static function drop(string $table): void { (new SchemaBuilder(DB::$default))->dropIfExists($table); }
+    public static function table(string $table, \Closure $cb): void { (new SchemaBuilder(DB::$default))->table($table, $cb); }
+    public static function getTables(): array { return (new SchemaBuilder(DB::$default))->getTables(); }
+}
+
+class SchemaBuilder
+{
+    public function __construct(public string $connection) {}
+    protected function db(): string { return DB::connection($this->connection)->database; }
+    public function create(string $table, \Closure $cb): void
+    {
+        $db = $this->db();
+        DB::$databases[$db] ??= [];
+        if (isset(DB::$databases[$db][$table])) throw new QueryException("SQLSTATE[42S01]: Base table or view already exists: 1050 Table '$table' already exists");
+        $bp = new Blueprint($table);
+        $cb($bp);
+        DB::$databases[$db][$table] = ['columns' => $bp->columns, 'rows' => [], 'next' => 1, 'increments' => $bp->increments, 'uniques' => $bp->uniques];
+        DB::logQuery($this->connection, "create table `$table` (" . implode(', ', array_map(fn ($c) => "`$c`", array_keys($bp->columns))) . ')', []);
+    }
+    public function table(string $table, \Closure $cb): void
+    {
+        $data = &DB::connection($this->connection)->tableData($table);
+        $bp = new Blueprint($table);
+        $cb($bp);
+        foreach ($bp->columns as $name => $col) {
+            $data['columns'][$name] = $col;
+            foreach ($data['rows'] as &$row) $row[$name] = $col['default'];
+            unset($row);
+        }
+        $data['uniques'] = array_merge($data['uniques'], $bp->uniques);
+    }
+    public function hasTable(string $table): bool { return isset(DB::$databases[$this->db()][$table]); }
+    public function hasColumn(string $table, string $column): bool { return isset(DB::$databases[$this->db()][$table]['columns'][$column]); }
+    public function dropIfExists(string $table): void { unset(DB::$databases[$this->db()][$table]); }
+    public function getTables(): array { return array_keys(DB::$databases[$this->db()] ?? []); }
+}
+
+class QueryBuilder
+{
+    public array $wheres = [];
+    public array $orders = [];
+    public ?int $limit = null;
+    public ?int $offset = null;
+    public array $columns = ['*'];
+
+    public function __construct(public ?Connection $connection, public string $table) {}
+
+    /* ---- building ---- */
+    public function select(...$columns): static { $this->columns = is_array($columns[0] ?? null) ? $columns[0] : $columns; return $this; }
+    public function where($column, $operator = null, $value = null, string $boolean = 'and'): static
+    {
+        if ($column instanceof \Closure) {
+            $nested = new QueryBuilder($this->connection, $this->table);
+            $column($nested);
+            $this->wheres[] = ['type' => 'nested', 'query' => $nested, 'boolean' => $boolean];
+            return $this;
+        }
+        if (is_array($column)) { foreach ($column as $k => $v) $this->where($k, '=', $v, $boolean); return $this; }
+        if (func_num_args() === 2 || ($value === null && !in_array($operator, ['=', '!=', '<>', '<', '>', '<=', '>=', 'like', 'not like'], true))) { $value = $operator; $operator = '='; }
+        $this->wheres[] = ['type' => 'basic', 'column' => $column, 'operator' => strtolower((string) $operator), 'value' => $value, 'boolean' => $boolean];
+        return $this;
+    }
+    public function orWhere($column, $operator = null, $value = null): static
+    {
+        if (func_num_args() === 2) return $this->where($column, '=', $operator, 'or');
+        return $this->where($column, $operator, $value, 'or');
+    }
+    public function whereIn(string $column, $values, string $boolean = 'and', bool $not = false): static
+    {
+        $values = $values instanceof Collection ? $values->all() : (array) $values;
+        $this->wheres[] = ['type' => $not ? 'notIn' : 'in', 'column' => $column, 'values' => array_values($values), 'boolean' => $boolean];
+        return $this;
+    }
+    public function whereNotIn(string $column, $values): static { return $this->whereIn($column, $values, 'and', true); }
+    public function whereNull(string $column): static { $this->wheres[] = ['type' => 'null', 'column' => $column, 'boolean' => 'and']; return $this; }
+    public function whereNotNull(string $column): static { $this->wheres[] = ['type' => 'notNull', 'column' => $column, 'boolean' => 'and']; return $this; }
+    public function orderBy(string $column, string $direction = 'asc'): static { $this->orders[] = [$column, strtolower($direction)]; return $this; }
+    public function orderByDesc(string $column): static { return $this->orderBy($column, 'desc'); }
+    public function latest(string $column = 'created_at'): static { return $this->orderBy($column, 'desc')->orderBy('id', 'desc'); }
+    public function oldest(string $column = 'created_at'): static { return $this->orderBy($column, 'asc'); }
+    public function limit(int $n): static { $this->limit = $n; return $this; }
+    public function take(int $n): static { return $this->limit($n); }
+    public function offset(int $n): static { $this->offset = $n; return $this; }
+    public function skip(int $n): static { return $this->offset($n); }
+    public function when($condition, callable $cb, ?callable $default = null): static
+    {
+        if (value($condition)) return $cb($this, $condition) ?? $this;
+        if ($default) return $default($this, $condition) ?? $this;
+        return $this;
+    }
+
+    /* ---- SQL text (for learning; the lab never parses it) ---- */
+    public function compileWheres(array &$bindings): string
+    {
+        $parts = [];
+        foreach ($this->wheres as $i => $w) {
+            $prefix = $i === 0 ? '' : $w['boolean'] . ' ';
+            $sql = match ($w['type']) {
+                'basic' => "`{$w['column']}` {$w['operator']} ?",
+                'in' => "`{$w['column']}` in (" . implode(', ', array_fill(0, max(1, count($w['values'])), '?')) . ')',
+                'notIn' => "`{$w['column']}` not in (" . implode(', ', array_fill(0, max(1, count($w['values'])), '?')) . ')',
+                'null' => "`{$w['column']}` is null",
+                'notNull' => "`{$w['column']}` is not null",
+                'nested' => '(' . $w['query']->compileWheres($bindings) . ')',
+            };
+            if ($w['type'] === 'basic') $bindings[] = $w['value'];
+            if ($w['type'] === 'in' || $w['type'] === 'notIn') array_push($bindings, ...$w['values']);
+            $parts[] = $prefix . $sql;
+        }
+        return implode(' ', $parts);
+    }
+    public function toSqlWithBindings(string $verb = 'select'): array
+    {
+        $bindings = [];
+        $cols = $this->columns === ['*'] ? '*' : implode(', ', array_map(fn ($c) => "`$c`", $this->columns));
+        $sql = match ($verb) {
+            'select' => "select $cols from `{$this->table}`",
+            'count' => "select count(*) as aggregate from `{$this->table}`",
+            'delete' => "delete from `{$this->table}`",
+            default => $verb,
+        };
+        $w = $this->compileWheres($bindings);
+        if ($w !== '') $sql .= ' where ' . $w;
+        if ($this->orders && $verb === 'select') $sql .= ' order by ' . implode(', ', array_map(fn ($o) => "`{$o[0]}` {$o[1]}", $this->orders));
+        if ($this->limit !== null && $verb === 'select') $sql .= ' limit ' . $this->limit;
+        if ($this->offset !== null && $verb === 'select') $sql .= ' offset ' . $this->offset;
+        return [$sql, $bindings];
+    }
+    public function toSql(): string { return $this->toSqlWithBindings()[0]; }
+    public function getBindings(): array { return $this->toSqlWithBindings()[1]; }
+    public function toRawSql(): string
+    {
+        [$sql, $b] = $this->toSqlWithBindings();
+        foreach ($b as $v) $sql = preg_replace('/\?/', is_string($v) ? "'" . addslashes($v) . "'" : var_export($v, true), $sql, 1);
+        return $sql;
+    }
+
+    /* ---- evaluation ---- */
+    public function matches(array $row): bool
+    {
+        $groups = [[]];
+        foreach ($this->wheres as $w) {
+            if ($w['boolean'] === 'or' && $groups[count($groups) - 1] !== []) $groups[] = [];
+            $groups[count($groups) - 1][] = $w;
+        }
+        foreach ($groups as $group) {
+            $ok = true;
+            foreach ($group as $w) if (!$this->matchOne($w, $row)) { $ok = false; break; }
+            if ($ok) return true;
+        }
+        return false;
+    }
+    protected function matchOne(array $w, array $row): bool
+    {
+        if ($w['type'] === 'nested') return $w['query']->matches($row);
+        $col = str_contains($w['column'], '.') ? substr($w['column'], strrpos($w['column'], '.') + 1) : $w['column'];
+        $actual = $row[$col] ?? null;
+        return match ($w['type']) {
+            'null' => $actual === null, 'notNull' => $actual !== null,
+            'in' => in_array($actual, $w['values']), 'notIn' => !in_array($actual, $w['values']),
+            'basic' => match ($w['operator']) {
+                '=' => $actual == $w['value'], '!=', '<>' => $actual != $w['value'],
+                '<' => $actual < $w['value'], '>' => $actual > $w['value'],
+                '<=' => $actual <= $w['value'], '>=' => $actual >= $w['value'],
+                'like' => (bool) preg_match('/^' . str_replace('%', '.*', preg_quote((string) $w['value'], '/')) . '$/i', (string) $actual),
+                'not like' => !preg_match('/^' . str_replace('%', '.*', preg_quote((string) $w['value'], '/')) . '$/i', (string) $actual),
+                default => false,
+            },
+        };
+    }
+
+    /** Raw matching rows as arrays (internal). */
+    public function rows(string $verb = 'select'): array
+    {
+        $data = &$this->connection->tableData($this->table);
+        [$sql, $bindings] = $this->toSqlWithBindings($verb);
+        DB::logQuery($this->connection->name, $sql, $bindings);
+        $rows = array_values(array_filter($data['rows'], fn ($r) => $this->matches($r)));
+        if ($this->orders) {
+            usort($rows, function ($a, $b) {
+                foreach ($this->orders as [$col, $dir]) {
+                    $c = ($a[$col] ?? null) <=> ($b[$col] ?? null);
+                    if ($c !== 0) return $dir === 'desc' ? -$c : $c;
+                }
+                return 0;
+            });
+        }
+        if ($this->offset !== null) $rows = array_slice($rows, $this->offset);
+        if ($this->limit !== null) $rows = array_slice($rows, 0, $this->limit);
+        if ($this->columns !== ['*']) $rows = array_map(fn ($r) => array_intersect_key($r, array_flip($this->columns)), $rows);
+        return $rows;
+    }
+
+    public function get(): Collection { return new Collection(array_map(fn ($r) => (object) $r, $this->rows())); }
+    public function first() { return $this->limit(1)->get()->first(); }
+    public function find($id) { return $this->where('id', $id)->first(); }
+    public function value(string $column) { $r = $this->first(); return $r ? $r->{$column} ?? null : null; }
+    public function pluck(string $column, ?string $key = null): Collection { return collect($this->rows())->pluck($column, $key); }
+    public function count(): int { $saved = [$this->limit, $this->offset]; $n = count($this->rows('count')); [$this->limit, $this->offset] = $saved; return $n; }
+    public function exists(): bool { return $this->count() > 0; }
+    public function doesntExist(): bool { return !$this->exists(); }
+    public function sum(string $c) { return collect($this->rows())->sum($c); }
+    public function max(string $c) { return collect($this->rows())->max($c); }
+    public function min(string $c) { return collect($this->rows())->min($c); }
+    public function avg(string $c) { return collect($this->rows())->avg($c); }
+
+    public function insert(array $values): bool
+    {
+        $rows = isset($values[0]) && is_array($values[0]) ? $values : [$values];
+        foreach ($rows as $r) $this->insertGetId($r);
+        return true;
+    }
+    public function insertGetId(array $values)
+    {
+        $data = &$this->connection->tableData($this->table);
+        foreach ($values as $col => $v) {
+            if (!array_key_exists($col, $data['columns'])) throw new QueryException("SQLSTATE[42S22]: Column not found: 1054 Unknown column '$col' in 'field list' (table `{$this->table}`)");
+        }
+        $row = [];
+        foreach ($data['columns'] as $col => $def) {
+            if (array_key_exists($col, $values)) $row[$col] = $values[$col];
+            elseif ($def['type'] === 'id') $row[$col] = $data['next'];
+            elseif ($def['hasDefault']) $row[$col] = $def['default'];
+            elseif ($def['nullable']) $row[$col] = null;
+            else throw new QueryException("SQLSTATE[HY000]: General error: 1364 Field '$col' doesn't have a default value (table `{$this->table}`)");
+            if (is_array($row[$col])) $row[$col] = json_encode($row[$col]);
+            if (is_bool($row[$col])) $row[$col] = (int) $row[$col];
+        }
+        foreach ($data['columns'] as $col => $def) {
+            if ($def['unique'] && $row[$col] !== null) foreach ($data['rows'] as $r) if ($r[$col] == $row[$col]) throw new QueryException("SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry '{$row[$col]}' for key '{$this->table}.$col'");
+        }
+        foreach ($data['uniques'] ?? [] as $cols) {
+            foreach ($data['rows'] as $r) {
+                $same = true;
+                foreach ($cols as $c) if (($r[$c] ?? null) != ($row[$c] ?? null)) { $same = false; break; }
+                if ($same) throw new QueryException("SQLSTATE[23000]: Integrity constraint violation: 1062 Duplicate entry '" . implode('-', array_map(fn ($c) => $row[$c], $cols)) . "' for key '{$this->table}." . implode('_', $cols) . "_unique'");
+            }
+        }
+        $id = $data['increments'] ? ($row['id'] ?? $data['next']) : ($row['id'] ?? count($data['rows']) + 1);
+        if ($data['increments']) $data['next'] = max($data['next'], (int) $id + 1);
+        $key = $data['increments'] ? (int) $id : (is_scalar($id) ? (string) $id : count($data['rows']));
+        while (!$data['increments'] && isset($data['rows'][$key])) $key .= '_';
+        $data['rows'][$key] = $row;
+        DB::logQuery($this->connection->name, "insert into `{$this->table}` (" . implode(', ', array_map(fn ($c) => "`$c`", array_keys($values))) . ') values (' . implode(', ', array_fill(0, count($values), '?')) . ')', array_values($values));
+        return $data['increments'] ? (int) $id : ($row['id'] ?? null);
+    }
+    public function update(array $values): int
+    {
+        $data = &$this->connection->tableData($this->table);
+        foreach ($values as $col => $v) if (!array_key_exists($col, $data['columns'])) throw new QueryException("SQLSTATE[42S22]: Column not found: 1054 Unknown column '$col' in 'field list' (table `{$this->table}`)");
+        $bindings = array_values($values);
+        $where = $this->compileWheres($bindings);
+        DB::logQuery($this->connection->name, "update `{$this->table}` set " . implode(', ', array_map(fn ($c) => "`$c` = ?", array_keys($values))) . ($where ? " where $where" : ''), $bindings);
+        $n = 0;
+        foreach ($data['rows'] as $k => $row) {
+            if ($this->matches($row)) {
+                foreach ($values as $c => $v) $data['rows'][$k][$c] = is_array($v) ? json_encode($v) : (is_bool($v) ? (int) $v : $v);
+                $n++;
+            }
+        }
+        return $n;
+    }
+    public function increment(string $column, $amount = 1): int
+    {
+        $data = &$this->connection->tableData($this->table); $n = 0;
+        foreach ($data['rows'] as $k => $row) if ($this->matches($row)) { $data['rows'][$k][$column] += $amount; $n++; }
+        DB::logQuery($this->connection->name, "update `{$this->table}` set `$column` = `$column` + $amount", []);
+        return $n;
+    }
+    public function decrement(string $column, $amount = 1): int { return $this->increment($column, -$amount); }
+    public function delete(): int
+    {
+        $data = &$this->connection->tableData($this->table);
+        [$sql, $b] = $this->toSqlWithBindings('delete');
+        DB::logQuery($this->connection->name, $sql, $b);
+        $n = 0;
+        foreach ($data['rows'] as $k => $row) if ($this->matches($row)) { unset($data['rows'][$k]); $n++; }
+        return $n;
+    }
+    public function truncate(): void { $data = &$this->connection->tableData($this->table); $data['rows'] = []; $data['next'] = 1; }
+}
+
+/* ------------------------------------------------------------ Eloquent */
+
+class ModelNotFoundException extends \RuntimeException { public function getStatusCode(): int { return 404; } }
+class MassAssignmentException extends \RuntimeException {}
+
+interface Scope { public function apply(Builder $builder, Model $model); }
+
+abstract class Model implements \ArrayAccess, \JsonSerializable
+{
+    protected $table;
+    protected $connection = null;
+    protected $primaryKey = 'id';
+    protected $keyType = 'int';
+    public $incrementing = true;
+    public $timestamps = true;
+    protected $fillable = [];
+    protected $guarded = ['*'];
+    protected $hidden = [];
+    protected $casts = [];
+    protected $attributes = [];
+    protected $original = [];
+    protected $relations = [];
+    public $exists = false;
+    public $wasRecentlyCreated = false;
+
+    protected static array $booted = [];
+    protected static array $globalScopes = [];
+    protected static array $dispatcher = [];
+    protected static bool $unguarded = false;
+
+    public function __construct(array $attributes = [])
+    {
+        static::bootIfNotBooted();
+        $this->initializeTraits();
+        $this->fill($attributes);
+    }
+
+    /* ---- booting, traits, events, scopes ---- */
+    protected static function bootIfNotBooted(): void
+    {
+        if (isset(static::$booted[static::class])) return;
+        static::$booted[static::class] = true;
+        static::boot();
+        static::booted();
+    }
+    protected static function boot(): void { static::bootTraits(); }
+    protected static function booted(): void {}
+    protected static function bootTraits(): void
+    {
+        foreach (lab_class_uses_recursive(static::class) as $trait) {
+            $method = 'boot' . class_basename($trait);
+            if (method_exists(static::class, $method)) forward_static_call([static::class, $method]);
+        }
+    }
+    protected function initializeTraits(): void
+    {
+        foreach (lab_class_uses_recursive(static::class) as $trait) {
+            $method = 'initialize' . class_basename($trait);
+            if (method_exists($this, $method)) $this->{$method}();
+        }
+    }
+    public static function addGlobalScope($scope, $implementation = null): void
+    {
+        static::bootIfNotBooted();
+        if (is_string($scope) && $implementation !== null) static::$globalScopes[static::class][$scope] = $implementation;
+        elseif ($scope instanceof \Closure) static::$globalScopes[static::class][spl_object_hash($scope)] = $scope;
+        elseif ($scope instanceof Scope) static::$globalScopes[static::class][get_class($scope)] = $scope;
+    }
+    public static function getGlobalScopes(): array { return static::$globalScopes[static::class] ?? []; }
+    public static function registerModelEvent(string $event, $callback): void { static::$dispatcher[static::class][$event][] = $callback; }
+    public static function creating($cb): void { static::registerModelEvent('creating', $cb); }
+    public static function created($cb): void { static::registerModelEvent('created', $cb); }
+    public static function updating($cb): void { static::registerModelEvent('updating', $cb); }
+    public static function updated($cb): void { static::registerModelEvent('updated', $cb); }
+    public static function saving($cb): void { static::registerModelEvent('saving', $cb); }
+    public static function saved($cb): void { static::registerModelEvent('saved', $cb); }
+    public static function deleting($cb): void { static::registerModelEvent('deleting', $cb); }
+    public static function deleted($cb): void { static::registerModelEvent('deleted', $cb); }
+    public static function observe($observer): void
+    {
+        $observer = is_string($observer) ? app($observer) : $observer;
+        foreach (['creating', 'created', 'updating', 'updated', 'saving', 'saved', 'deleting', 'deleted'] as $e) {
+            if (method_exists($observer, $e)) static::registerModelEvent($e, [$observer, $e]);
+        }
+    }
+    protected function fireModelEvent(string $event): bool
+    {
+        foreach (static::$dispatcher[static::class][$event] ?? [] as $cb) {
+            if ($cb($this) === false && str_ends_with($event, 'ing')) {
+                lab_trace(class_basename($this) . " '$event' listener returned false, so the operation was cancelled", 'deny');
+                return false;
+            }
+        }
+        return true;
+    }
+    public static function unguard(bool $state = true): void { static::$unguarded = $state; }
+    public static function reguard(): void { static::$unguarded = false; }
+
+    /* ---- attributes ---- */
+    public function getTable(): string { return $this->table ?? lab_plural(lab_snake(class_basename($this))); }
+    public function setTable(string $t): static { $this->table = $t; return $this; }
+    public function getConnectionName(): ?string { return $this->connection; }
+    public function setConnection(?string $c): static { $this->connection = $c; return $this; }
+    public function getKeyName(): string { return $this->primaryKey; }
+    public function getKey() { return $this->attributes[$this->primaryKey] ?? null; }
+    public function getForeignKey(): string { return lab_snake(class_basename($this)) . '_' . $this->primaryKey; }
+    public function getMorphClass(): string { return static::class; }
+    public function getFillable(): array { return $this->fillable; }
+    public function isFillable(string $key): bool
+    {
+        if (static::$unguarded) return true;
+        if (in_array($key, $this->fillable, true)) return true;
+        if ($this->fillable) return false;
+        return $this->guarded !== ['*'] && !in_array($key, $this->guarded, true);
+    }
+    public function fill(array $attributes): static
+    {
+        foreach ($attributes as $k => $v) {
+            if ($this->isFillable($k)) $this->setAttribute($k, $v);
+            elseif ($this->fillable === [] && $this->guarded === ['*']) {
+                throw new MassAssignmentException("Add [$k] to fillable property to allow mass assignment on [" . static::class . '].');
+            }
+        }
+        return $this;
+    }
+    public function forceFill(array $attributes): static { foreach ($attributes as $k => $v) $this->setAttribute($k, $v); return $this; }
+    public function setAttribute(string $key, $value): static
+    {
+        $mutator = 'set' . Str::studly($key) . 'Attribute';
+        if (method_exists($this, $mutator)) { $this->{$mutator}($value); return $this; }
+        $cast = $this->casts[$key] ?? null;
+        if (in_array($cast, ['array', 'json', 'collection'], true) && !is_string($value) && $value !== null) $value = json_encode($value instanceof Collection ? $value->all() : $value);
+        if ($cast === 'hashed' && $value !== null) $value = 'hashed:' . $value;
+        $this->attributes[$key] = $value;
+        return $this;
+    }
+    public function getAttribute(string $key)
+    {
+        if ($key === '') return null;
+        $accessor = 'get' . Str::studly($key) . 'Attribute';
+        if (method_exists($this, $accessor)) return $this->{$accessor}($this->attributes[$key] ?? null);
+        if (array_key_exists($key, $this->attributes)) return $this->castAttribute($key, $this->attributes[$key]);
+        if (array_key_exists($key, $this->relations)) return $this->relations[$key];
+        if (method_exists($this, $key) && !method_exists(Model::class, $key)) {
+            $rel = $this->{$key}();
+            if ($rel instanceof Relation) return $this->relations[$key] = $rel->getResults();
+        }
+        return null;
+    }
+    protected function castAttribute(string $key, $value)
+    {
+        if ($value === null) return null;
+        return match ($this->casts[$key] ?? null) {
+            'int', 'integer' => (int) $value,
+            'bool', 'boolean' => (bool) $value,
+            'float', 'decimal' => (float) $value,
+            'string' => (string) $value,
+            'array', 'json' => is_string($value) ? json_decode($value, true) : $value,
+            'collection' => collect(is_string($value) ? json_decode($value, true) : $value),
+            'object' => is_string($value) ? json_decode($value) : $value,
+            default => $value,
+        };
+    }
+    public function getAttributes(): array { return $this->attributes; }
+    public function getOriginal(?string $key = null) { return $key ? ($this->original[$key] ?? null) : $this->original; }
+    public function getDirty(): array
+    {
+        $dirty = [];
+        foreach ($this->attributes as $k => $v) if (!array_key_exists($k, $this->original) || $this->original[$k] !== $v) $dirty[$k] = $v;
+        return $dirty;
+    }
+    public function isDirty($attrs = null): bool { $d = $this->getDirty(); return $attrs === null ? !empty($d) : (bool) array_intersect_key($d, array_flip((array) $attrs)); }
+    public function wasChanged($attrs = null): bool { return $this->isDirty($attrs); }
+    public function syncOriginal(): static { $this->original = $this->attributes; return $this; }
+    public function setRelation(string $name, $value): static { $this->relations[$name] = $value; return $this; }
+    public function relationLoaded(string $name): bool { return array_key_exists($name, $this->relations); }
+    public function unsetRelation(string $name): static { unset($this->relations[$name]); return $this; }
+    public function load($relations): static { foreach ((array) $relations as $r) { $this->relations[$r] = $this->{$r}()->getResults(); } return $this; }
+
+    public function __get($key) { return $this->getAttribute($key); }
+    public function __set($key, $value) { $this->setAttribute($key, $value); }
+    public function __isset($key) { return $this->getAttribute($key) !== null; }
+    public function __unset($key) { unset($this->attributes[$key], $this->relations[$key]); }
+    public function offsetExists($k): bool { return $this->__isset($k); }
+    public function offsetGet($k): mixed { return $this->getAttribute($k); }
+    public function offsetSet($k, $v): void { $this->setAttribute($k, $v); }
+    public function offsetUnset($k): void { $this->__unset($k); }
+
+    public function toArray(): array
+    {
+        $out = [];
+        foreach ($this->attributes as $k => $v) if (!in_array($k, $this->hidden, true)) $out[$k] = $this->castAttribute($k, $v);
+        foreach ($this->relations as $k => $v) $out[$k] = is_object($v) && method_exists($v, 'toArray') ? $v->toArray() : $v;
+        return $out;
+    }
+    public function jsonSerialize(): mixed { return $this->toArray(); }
+    public function toJson(int $flags = 0): string { return json_encode($this->toArray(), $flags); }
+    public function __toString(): string { return $this->toJson(); }
+    public function labDump(int $depth = 0): string { return static::class . ' ' . lab_export($this->toArray(), $depth); }
+    public function is(?Model $other): bool { return $other && get_class($other) === static::class && $other->getKey() == $this->getKey() && $other->getTable() === $this->getTable(); }
+    public function isNot(?Model $other): bool { return !$this->is($other); }
+
+    /* ---- querying ---- */
+    public function newBaseQuery(): QueryBuilder { return DB::connection($this->getConnectionName())->table($this->getTable()); }
+    public function newQueryWithoutScopes(): Builder { return new Builder($this->newBaseQuery(), $this); }
+    public function newQuery(): Builder { return $this->newQueryWithoutScopes()->applyScopesLater(static::getGlobalScopes()); }
+    public static function query(): Builder { return (new static())->newQuery(); }
+    public static function all($columns = ['*']): Collection { return static::query()->get(); }
+    public static function create(array $attributes = []): static { return static::query()->create($attributes); }
+    public static function __callStatic($method, $args) { return (new static())->newQuery()->{$method}(...$args); }
+    public function __call($method, $args)
+    {
+        if (in_array($method, ['increment', 'decrement'], true)) {
+            $n = $this->newQueryWithoutScopes()->where($this->primaryKey, $this->getKey())->toBase()->{$method}(...$args);
+            $this->attributes[$args[0]] += ($method === 'increment' ? 1 : -1) * ($args[1] ?? 1);
+            $this->syncOriginal();
+            return $n;
+        }
+        return $this->newQuery()->{$method}(...$args);
+    }
+    public function newInstance(array $attributes = [], bool $exists = false): static
+    {
+        $m = new static();
+        $m->exists = $exists;
+        $m->setConnection($this->getConnectionName());
+        $m->setTable($this->getTable());
+        if ($exists) { $m->attributes = $attributes; $m->syncOriginal(); } else $m->fill($attributes);
+        return $m;
+    }
+    public function newFromBuilder(array $row): static { return $this->newInstance($row, true); }
+
+    public function save(): bool
+    {
+        if (!$this->fireModelEvent('saving')) return false;
+        $query = $this->newQueryWithoutScopes();
+        if ($this->exists) {
+            if (!$this->isDirty()) { $this->fireModelEvent('saved'); return true; }
+            if (!$this->fireModelEvent('updating')) return false;
+            if ($this->timestamps && $this->hasColumn('updated_at')) $this->attributes['updated_at'] = now();
+            $query->toBase()->where($this->primaryKey, $this->getKey())->update($this->getDirty());
+            $this->fireModelEvent('updated');
+        } else {
+            if (!$this->fireModelEvent('creating')) return false;
+            if ($this->timestamps) {
+                if ($this->hasColumn('created_at')) $this->attributes['created_at'] ??= now();
+                if ($this->hasColumn('updated_at')) $this->attributes['updated_at'] ??= now();
+            }
+            $id = $query->toBase()->insertGetId($this->attributes);
+            if ($this->incrementing && $id !== null) $this->attributes[$this->primaryKey] = $id;
+            $row = $this->newQueryWithoutScopes()->toBase()->where($this->primaryKey, $this->getKey())->rows()[0] ?? null;
+            if ($row) $this->attributes = $row;
+            $this->exists = true;
+            $this->wasRecentlyCreated = true;
+            $this->fireModelEvent('created');
+        }
+        $this->syncOriginal();
+        $this->fireModelEvent('saved');
+        return true;
+    }
+    protected function hasColumn(string $c): bool
+    {
+        $db = DB::connection($this->getConnectionName())->database;
+        return isset(DB::$databases[$db][$this->getTable()]['columns'][$c]);
+    }
+    public function update(array $attributes = []): bool { return $this->fill($attributes)->save(); }
+    public function delete(): bool
+    {
+        if (!$this->exists) return false;
+        if (!$this->fireModelEvent('deleting')) return false;
+        $this->newQueryWithoutScopes()->toBase()->where($this->primaryKey, $this->getKey())->delete();
+        $this->exists = false;
+        $this->fireModelEvent('deleted');
+        return true;
+    }
+    public function fresh(): ?static { return $this->exists ? static::query()->withoutGlobalScopes()->find($this->getKey()) : null; }
+    public function refresh(): static
+    {
+        $f = $this->newQueryWithoutScopes()->find($this->getKey());
+        if ($f) { $this->attributes = $f->attributes; $this->syncOriginal(); $this->relations = []; }
+        return $this;
+    }
+
+    /* ---- relationships ---- */
+    public function hasMany(string $related, ?string $foreignKey = null, ?string $localKey = null): HasMany
+    {
+        return new HasMany((new $related())->newQuery(), $this, $foreignKey ?? $this->getForeignKey(), $localKey ?? $this->primaryKey);
+    }
+    public function hasOne(string $related, ?string $foreignKey = null, ?string $localKey = null): HasOne
+    {
+        return new HasOne((new $related())->newQuery(), $this, $foreignKey ?? $this->getForeignKey(), $localKey ?? $this->primaryKey);
+    }
+    public function belongsTo(string $related, ?string $foreignKey = null, ?string $ownerKey = null): BelongsTo
+    {
+        $instance = new $related();
+        return new BelongsTo($instance->newQuery(), $this, $foreignKey ?? lab_snake(class_basename($related)) . '_id', $ownerKey ?? $instance->getKeyName());
+    }
+    public function belongsToMany(string $related, ?string $table = null, ?string $foreignPivotKey = null, ?string $relatedPivotKey = null): BelongsToMany
+    {
+        $instance = new $related();
+        $names = [lab_snake(class_basename($this)), lab_snake(class_basename($related))];
+        sort($names);
+        return new BelongsToMany($instance->newQuery(), $this, $table ?? implode('_', $names), $foreignPivotKey ?? $this->getForeignKey(), $relatedPivotKey ?? $instance->getForeignKey());
+    }
+    /** Polymorphic many-to-many: the pivot also stores "{name}_type" = the parent's class. */
+    public function morphToMany(string $related, string $name, ?string $table = null, ?string $foreignPivotKey = null, ?string $relatedPivotKey = null): BelongsToMany
+    {
+        $instance = new $related();
+        $rel = new BelongsToMany($instance->newQuery(), $this, $table ?? lab_plural($name), $foreignPivotKey ?? "{$name}_id", $relatedPivotKey ?? $instance->getForeignKey());
+        return $rel->withPivotValue("{$name}_type", $this->getMorphClass());
+    }
+}
+
+function lab_class_uses_recursive($class): array
+{
+    $results = [];
+    foreach (array_reverse(class_parents($class) ?: []) + [$class => $class] as $c) {
+        foreach (lab_trait_uses_recursive($c) as $t) $results[$t] = $t;
+    }
+    return array_values($results);
+}
+function lab_trait_uses_recursive(string $trait): array
+{
+    $traits = class_uses($trait) ?: [];
+    foreach ($traits as $t) $traits += lab_trait_uses_recursive($t);
+    return $traits;
+}
+
+class Builder
+{
+    protected array $scopes = [];
+    protected array $removedScopes = [];
+    protected array $eagerLoad = [];
+
+    public function __construct(protected QueryBuilder $query, protected Model $model) {}
+
+    public function applyScopesLater(array $scopes): static { $this->scopes = $scopes; return $this; }
+    public function withoutGlobalScope($scope): static
+    {
+        $key = is_object($scope) ? get_class($scope) : $scope;
+        $this->removedScopes[] = $key;
+        unset($this->scopes[$key]);
+        return $this;
+    }
+    public function withoutGlobalScopes(?array $scopes = null): static
+    {
+        if ($scopes === null) { $this->scopes = []; return $this; }
+        foreach ($scopes as $s) $this->withoutGlobalScope($s);
+        return $this;
+    }
+    protected function applyScopes(): QueryBuilder
+    {
+        if (!$this->scopes) return $this->query;
+        $clone = clone $this;
+        $clone->query = clone $this->query;
+        $clone->scopes = [];
+        $original = $clone->query->wheres;
+        $clone->query->wheres = [];
+        foreach ($this->scopes as $name => $scope) {
+            if ($scope instanceof Scope) $scope->apply($clone, $this->model);
+            else $scope($clone);
+        }
+        $scopeWheres = $clone->query->wheres;
+        // user wheres are grouped so an orWhere can't escape the scope
+        $clone->query->wheres = $scopeWheres;
+        if ($original) {
+            $nested = new QueryBuilder($this->query->connection, $this->query->table);
+            $nested->wheres = $original;
+            $clone->query->wheres[] = ['type' => 'nested', 'query' => $nested, 'boolean' => 'and'];
+        }
+        return $clone->query;
+    }
+    public function toBase(): QueryBuilder { return $this->applyScopes(); }
+    public function getQuery(): QueryBuilder { return $this->query; }
+    public function getModel(): Model { return $this->model; }
+
+    public function where($column, $operator = null, $value = null, string $boolean = 'and'): static
+    {
+        if ($column instanceof \Closure) {
+            $nested = new Builder(new QueryBuilder($this->query->connection, $this->query->table), $this->model);
+            $column($nested);
+            $this->query->wheres[] = ['type' => 'nested', 'query' => $nested->getQuery(), 'boolean' => $boolean];
+            return $this;
+        }
+        $this->query->where(...func_get_args());
+        return $this;
+    }
+    public function orWhere($column, $operator = null, $value = null): static
+    {
+        if ($column instanceof \Closure) return $this->where($column, null, null, 'or');
+        $this->query->orWhere(...func_get_args());
+        return $this;
+    }
+    public function with($relations): static { $this->eagerLoad = array_merge($this->eagerLoad, (array) $relations); return $this; }
+    public function whereKey($id): static { $this->query->{is_array($id) ? 'whereIn' : 'where'}($this->model->getKeyName(), $id); return $this; }
+
+    public function get(): Collection
+    {
+        $models = array_map(fn ($r) => $this->model->newFromBuilder($r), $this->applyScopes()->rows());
+        foreach ($this->eagerLoad as $rel) foreach ($models as $m) $m->load($rel);
+        return new Collection($models);
+    }
+    public function first() { $this->query->limit(1); return $this->get()->first(); }
+    public function firstOrFail()
+    {
+        return $this->first() ?? throw new ModelNotFoundException('No query results for model [' . get_class($this->model) . '].');
+    }
+    public function find($id)
+    {
+        if (is_array($id) || $id instanceof Collection) return $this->findMany($id);
+        return $this->where($this->model->getKeyName(), $id)->first();
+    }
+    public function findMany($ids): Collection { return $this->whereIn($this->model->getKeyName(), $ids)->get(); }
+    public function findOrFail($id)
+    {
+        return $this->find($id) ?? throw new ModelNotFoundException('No query results for model [' . get_class($this->model) . "] $id");
+    }
+    public function firstWhere($column, $operator = null, $value = null) { return $this->where(...func_get_args())->first(); }
+    public function create(array $attributes = []): Model
+    {
+        $m = $this->model->newInstance($attributes);
+        $m->save();
+        return $m;
+    }
+    public function make(array $attributes = []): Model { return $this->model->newInstance($attributes); }
+    public function firstOrCreate(array $search, array $extra = []): Model { return $this->where($search)->first() ?? $this->create(array_merge($search, $extra)); }
+    public function firstOrNew(array $search, array $extra = []): Model { return $this->where($search)->first() ?? $this->model->newInstance(array_merge($search, $extra)); }
+    public function updateOrCreate(array $search, array $values = []): Model
+    {
+        $m = (clone $this)->where($search)->first();
+        if ($m) { $m->update($values); return $m; }
+        return $this->create(array_merge($search, $values));
+    }
+    public function count(): int { return $this->applyScopes()->count(); }
+    public function exists(): bool { return $this->count() > 0; }
+    public function doesntExist(): bool { return !$this->exists(); }
+    public function pluck(string $column, ?string $key = null): Collection { return $this->get()->pluck($column, $key); }
+    public function value(string $column) { return $this->first()?->{$column}; }
+    public function sum(string $c) { return $this->get()->sum($c); }
+    public function max(string $c) { return $this->get()->max($c); }
+    public function min(string $c) { return $this->get()->min($c); }
+    public function avg(string $c) { return $this->get()->avg($c); }
+    public function update(array $values): int { return $this->applyScopes()->update($values); }
+    public function delete(): int { return $this->applyScopes()->delete(); }
+    public function toSql(): string { return $this->applyScopes()->toSql(); }
+    public function toRawSql(): string { return $this->applyScopes()->toRawSql(); }
+    public function getBindings(): array { return $this->applyScopes()->getBindings(); }
+    public function each(callable $cb) { return $this->get()->each($cb); }
+
+    public function __call($method, $args)
+    {
+        $scope = 'scope' . ucfirst($method);
+        if (method_exists($this->model, $scope)) { $this->model->{$scope}($this, ...$args); return $this; }
+        if (method_exists($this->query, $method)) {
+            $r = $this->query->{$method}(...$args);
+            return $r instanceof QueryBuilder ? $this : $r;
+        }
+        throw new \BadMethodCallException('Call to undefined method ' . get_class($this->model) . "::$method()");
+    }
+    public function __clone() { $this->query = clone $this->query; }
+}
+
+abstract class Relation
+{
+    public function __construct(protected Builder $query, protected Model $parent) { $this->addConstraints(); }
+    abstract protected function addConstraints(): void;
+    abstract public function getResults();
+    public function getQuery(): Builder { return $this->query; }
+    public function get(): Collection { return $this->query->get(); }
+    public function __call($method, $args)
+    {
+        $r = $this->query->{$method}(...$args);
+        return $r === $this->query ? $this : $r;
+    }
+}
+
+class HasMany extends Relation
+{
+    public function __construct(Builder $query, Model $parent, protected string $foreignKey, protected string $localKey) { parent::__construct($query, $parent); }
+    protected function addConstraints(): void { $this->query->where($this->foreignKey, $this->parent->getAttribute($this->localKey)); }
+    public function getResults() { return $this->query->get(); }
+    public function make(array $attributes = []): Model { return $this->query->make($attributes)->setAttribute($this->foreignKey, $this->parent->getAttribute($this->localKey)); }
+    public function create(array $attributes = []): Model { $m = $this->make($attributes); $m->save(); return $m; }
+    public function save(Model $m): Model { $m->setAttribute($this->foreignKey, $this->parent->getAttribute($this->localKey)); $m->save(); return $m; }
+    public function createMany(array $rows): Collection { return collect(array_map(fn ($r) => $this->create($r), $rows)); }
+}
+class HasOne extends HasMany { public function getResults() { return $this->query->first(); } }
+
+class BelongsTo extends Relation
+{
+    public function __construct(Builder $query, Model $child, protected string $foreignKey, protected string $ownerKey) { parent::__construct($query, $child); }
+    protected function addConstraints(): void { $this->query->where($this->ownerKey, $this->parent->getAttribute($this->foreignKey)); }
+    public function getResults() { return $this->parent->getAttribute($this->foreignKey) === null ? null : $this->query->first(); }
+    public function associate(Model $m): Model { $this->parent->setAttribute($this->foreignKey, $m->getAttribute($this->ownerKey)); return $this->parent->setRelation(lab_snake(class_basename($m)), $m); }
+    public function dissociate(): Model { return $this->parent->setAttribute($this->foreignKey, null); }
+}
+
+class BelongsToMany extends Relation
+{
+    protected array $pivotValues = [];
+    protected bool $constrained = false;
+
+    public function __construct(Builder $query, Model $parent, protected string $table, protected string $foreignPivotKey, protected string $relatedPivotKey)
+    {
+        $this->query = $query; $this->parent = $parent;
+    }
+    protected function addConstraints(): void {}
+    public function withPivotValue(string $column, $value): static { $this->pivotValues[$column] = $value; return $this; }
+    public function withPivot(...$c): static { return $this; }
+    public function withTimestamps(): static { return $this; }
+    public function getTable(): string { return $this->table; }
+    protected function pivot(): QueryBuilder
+    {
+        $q = DB::connection($this->parent->getConnectionName())->table($this->table)->where($this->foreignPivotKey, $this->parent->getKey());
+        foreach ($this->pivotValues as $c => $v) $q->where($c, $v);
+        return $q;
+    }
+    public function relatedIds(): array { return array_values(array_unique(array_map(fn ($r) => $r[$this->relatedPivotKey], $this->pivot()->rows()))); }
+    protected function constrained(): Builder
+    {
+        $q = clone $this->query;
+        $q->whereIn($q->getModel()->getKeyName(), $this->relatedIds());
+        return $q;
+    }
+    public function getResults() { return $this->constrained()->get(); }
+    public function get(): Collection { return $this->constrained()->get(); }
+    protected function parseIds($ids): array
+    {
+        if ($ids instanceof Model) return [$ids->getKey()];
+        if ($ids instanceof Collection) return $ids->map(fn ($m) => $m instanceof Model ? $m->getKey() : $m)->values()->all();
+        return array_map(fn ($i) => $i instanceof Model ? $i->getKey() : $i, (array) $ids);
+    }
+    public function attach($ids, array $attributes = []): void
+    {
+        foreach ($this->parseIds($ids) as $id) {
+            DB::connection($this->parent->getConnectionName())->table($this->table)->insert(array_merge(
+                [$this->foreignPivotKey => $this->parent->getKey(), $this->relatedPivotKey => $id], $this->pivotValues, $attributes));
+        }
+    }
+    public function detach($ids = null): int
+    {
+        $q = $this->pivot();
+        if ($ids !== null) $q->whereIn($this->relatedPivotKey, $this->parseIds($ids));
+        return $q->delete();
+    }
+    public function sync($ids, bool $detaching = true): array
+    {
+        $new = $this->parseIds($ids);
+        $current = $this->relatedIds();
+        $detach = $detaching ? array_values(array_diff($current, $new)) : [];
+        if ($detach) $this->detach($detach);
+        $attach = array_values(array_diff($new, $current));
+        if ($attach) $this->attach($attach);
+        return ['attached' => $attach, 'detached' => $detach, 'updated' => []];
+    }
+    public function syncWithoutDetaching($ids): array { return $this->sync($ids, false); }
+    public function toggle($ids): array
+    {
+        $ids = $this->parseIds($ids); $current = $this->relatedIds();
+        $detach = array_values(array_intersect($ids, $current)); $attach = array_values(array_diff($ids, $current));
+        if ($detach) $this->detach($detach);
+        if ($attach) $this->attach($attach);
+        return ['attached' => $attach, 'detached' => $detach];
+    }
+    public function __call($method, $args)
+    {
+        $q = $this->constrained();
+        $r = $q->{$method}(...$args);
+        return $r === $q ? $q : $r;
+    }
+}
+
+/* ---------------------------------------------------- Auth & Gate */
+
+class AuthenticationException extends \Exception { public function getStatusCode(): int { return 401; } }
+class AuthorizationException extends \Exception
+{
+    public function __construct(string $message = 'This action is unauthorized.') { parent::__construct($message); }
+    public function getStatusCode(): int { return 403; }
+}
+
+class AuthManager
+{
+    public ?Model $user = null;
+    public function login(Model $user): void { $this->user = $user; lab_trace('Auth: logged in as ' . class_basename($user) . ' #' . $user->getKey() . ($user->name ? " ({$user->name})" : ''), 'info'); }
+    public function loginUsingId($id) { return null; }
+    public function setUser(Model $user): void { $this->user = $user; }
+    public function logout(): void { $this->user = null; lab_trace('Auth: logged out', 'info'); }
+    public function user(): ?Model { return $this->user; }
+    public function check(): bool { return $this->user !== null; }
+    public function guest(): bool { return $this->user === null; }
+    public function id() { return $this->user?->getKey(); }
+    public function guard($name = null): static { return $this; }
+}
+class Auth { public static function __callStatic($m, $a) { return app(AuthManager::class)->{$m}(...$a); } }
+Container::getInstance()->singleton(AuthManager::class);
+function auth($guard = null): AuthManager { return app(AuthManager::class); }
+
+class Response
+{
+    public function __construct(public bool $allowed, public ?string $message = null, public ?int $code = null) {}
+    public static function allow(?string $message = null): static { return new static(true, $message); }
+    public static function deny(?string $message = null, ?int $code = null): static { return new static(false, $message ?? 'This action is unauthorized.', $code); }
+    public static function denyAsNotFound(?string $message = null): static { return new static(false, $message ?? 'Not Found', 404); }
+    public function allowed(): bool { return $this->allowed; }
+    public function denied(): bool { return !$this->allowed; }
+    public function message(): ?string { return $this->message; }
+}
+class_alias('Response', 'GateResponse');
+
+class GateManager
+{
+    public array $abilities = [];
+    public array $before = [];
+    public array $after = [];
+    public array $policies = [];
+    public bool $trace = true;
+    protected ?Model $forUser = null;
+    protected bool $userSet = false;
+
+    public function define(string $ability, $callback): static { $this->abilities[$ability] = $callback; return $this; }
+    public function before(callable $cb): static { $this->before[] = $cb; return $this; }
+    public function after(callable $cb): static { $this->after[] = $cb; return $this; }
+    public function policy(string $class, string $policy): static { $this->policies[$class] = $policy; return $this; }
+    public function has($ability): bool { return isset($this->abilities[$ability]); }
+    public function abilities(): array { return $this->abilities; }
+    public function forUser(?Model $user): static
+    {
+        $g = clone $this; $g->forUser = $user; $g->userSet = true; return $g;
+    }
+    protected function user(): ?Model { return $this->userSet ? $this->forUser : auth()->user(); }
+
+    public function inspect(string $ability, $arguments = []): Response
+    {
+        $arguments = is_array($arguments) ? $arguments : [$arguments];
+        $user = $this->user();
+        $who = $user ? class_basename($user) . ' #' . $user->getKey() . ($user->name ? " ({$user->name})" : '') : 'guest';
+        $result = null; $via = '';
+        if (!$user) { $result = false; $via = 'nobody is logged in'; }
+        if ($result === null) foreach ($this->before as $cb) {
+            $r = $cb($user, $ability, $arguments);
+            if ($r !== null) { $result = $r; $via = 'a Gate::before() callback'; break; }
+        }
+        if ($result === null && isset($this->abilities[$ability])) {
+            $cb = $this->abilities[$ability];
+            if (is_array($cb) && is_string($cb[0])) $cb[0] = app($cb[0]);
+            if (is_string($cb) && str_contains($cb, '@')) { [$c, $m] = explode('@', $cb); $cb = [app($c), $m]; }
+            $result = $cb($user, ...$arguments); $via = "Gate::define('$ability')";
+        }
+        if ($result === null && ($policy = $this->policyFor($arguments[0] ?? null)) && method_exists($policy, $ability)) {
+            if (method_exists($policy, 'before')) $result = $policy->before($user, $ability);
+            if ($result === null) {
+                $args = is_string($arguments[0] ?? null) ? array_slice($arguments, 1) : $arguments;
+                $result = $policy->{$ability}($user, ...$args);
+            }
+            $via = class_basename($policy) . "::$ability()";
+        }
+        foreach ($this->after as $cb) { $r = $cb($user, $ability, $result, $arguments); if ($result === null && $r !== null) { $result = $r; $via = 'a Gate::after() callback'; } }
+        if ($result === null) { $result = false; $via = $via ?: "no rule named '$ability' exists"; }
+        $response = $result instanceof Response ? $result : ($result ? Response::allow() : Response::deny());
+        if ($this->trace) lab_trace("Gate: can $who '$ability'? → " . ($response->allowed() ? 'ALLOWED' : 'DENIED') . " ($via)", $response->allowed() ? 'ok' : 'deny');
+        return $response;
+    }
+    protected function policyFor($subject)
+    {
+        if ($subject === null) return null;
+        $class = is_object($subject) ? get_class($subject) : (is_string($subject) && class_exists($subject) ? $subject : null);
+        if (!$class) return null;
+        if (isset($this->policies[$class])) return app($this->policies[$class]);
+        return null;
+    }
+    public function allows($ability, $arguments = []): bool
+    {
+        foreach ((array) $ability as $a) if (!$this->inspect($a, $arguments)->allowed()) return false;
+        return true;
+    }
+    public function denies($ability, $arguments = []): bool { return !$this->allows($ability, $arguments); }
+    public function check($abilities, $arguments = []): bool { return $this->allows($abilities, $arguments); }
+    public function any(array $abilities, $arguments = []): bool { foreach ($abilities as $a) if ($this->inspect($a, $arguments)->allowed()) return true; return false; }
+    public function none(array $abilities, $arguments = []): bool { return !$this->any($abilities, $arguments); }
+    public function authorize(string $ability, $arguments = []): Response
+    {
+        $r = $this->inspect($ability, $arguments);
+        if ($r->denied()) {
+            if ($r->code === 404) throw new HttpException(404, $r->message());
+            throw new AuthorizationException($r->message() ?? 'This action is unauthorized.');
+        }
+        return $r;
+    }
+}
+Container::getInstance()->singleton(GateManager::class);
+class Gate { public static function __callStatic($m, $a) { return app(GateManager::class)->{$m}(...$a); } }
+
+trait Authorizable
+{
+    public function can($abilities, $arguments = []): bool { return Gate::forUser($this)->check($abilities, $arguments); }
+    public function canAny($abilities, $arguments = []): bool { return Gate::forUser($this)->any((array) $abilities, $arguments); }
+    public function cannot($abilities, $arguments = []): bool { return !$this->can($abilities, $arguments); }
+    public function cant($abilities, $arguments = []): bool { return !$this->can($abilities, $arguments); }
+}
+
+/** Base class for your User model (real Laravel: Illuminate\Foundation\Auth\User). */
+abstract class Authenticatable extends Model
+{
+    use Authorizable;
+    protected $hidden = ['password', 'remember_token'];
+    public function getAuthIdentifier() { return $this->getKey(); }
+}
+
+/* ------------------------------------------------------------ Validation */
+
+class MessageBag implements \Countable, \JsonSerializable
+{
+    public function __construct(protected array $messages = []) {}
+    public function add(string $key, string $message): static { $this->messages[$key][] = $message; return $this; }
+    public function has($key): bool { foreach ((array) $key as $k) if (!empty($this->messages[$k])) return true; return false; }
+    public function first(?string $key = null): string
+    {
+        if ($key === null) { foreach ($this->messages as $m) return $m[0]; return ''; }
+        return $this->messages[$key][0] ?? '';
+    }
+    public function get(string $key): array { return $this->messages[$key] ?? []; }
+    public function all(): array { return array_merge([], ...array_values($this->messages)); }
+    public function messages(): array { return $this->messages; }
+    public function toArray(): array { return $this->messages; }
+    public function keys(): array { return array_keys($this->messages); }
+    public function count(): int { return count($this->all()); }
+    public function any(): bool { return $this->count() > 0; }
+    public function isEmpty(): bool { return $this->count() === 0; }
+    public function isNotEmpty(): bool { return $this->count() > 0; }
+    public function jsonSerialize(): mixed { return $this->messages; }
+}
+
+class ValidationException extends \Exception
+{
+    public function __construct(public Validator $validator) { parent::__construct($validator->errors()->first() . ($validator->errors()->count() > 1 ? ' (and ' . ($validator->errors()->count() - 1) . ' more errors)' : '')); }
+    public function errors(): array { return $this->validator->errors()->messages(); }
+    public static function withMessages(array $messages): static
+    {
+        $v = new Validator([], []);
+        foreach ($messages as $k => $ms) foreach ((array) $ms as $m) $v->errors()->add($k, $m);
+        return new static($v);
+    }
+    public function getStatusCode(): int { return 422; }
+}
+
+class Validator
+{
+    protected MessageBag $errors;
+    protected bool $ran = false;
+    public static array $customRules = [];
+
+    public function __construct(protected array $data, protected array $rules, protected array $messages = [], protected array $attributes = [])
+    {
+        $this->errors = new MessageBag();
+    }
+    public static function make(array $data, array $rules, array $messages = [], array $attributes = []): static { return new static($data, $rules, $messages, $attributes); }
+    public static function extend(string $rule, callable $cb): void { static::$customRules[$rule] = $cb; }
+
+    public function errors(): MessageBag { if (!$this->ran) $this->run(); return $this->errors; }
+    public function fails(): bool { return $this->errors()->any(); }
+    public function passes(): bool { return !$this->fails(); }
+    public function validated(): array
+    {
+        if ($this->fails()) throw new ValidationException($this);
+        return array_intersect_key($this->data, $this->rules);
+    }
+    public function validate(): array { return $this->validated(); }
+
+    protected function run(): void
+    {
+        $this->ran = true;
+        foreach ($this->rules as $field => $rules) {
+            $rules = is_string($rules) ? explode('|', $rules) : $rules;
+            $value = data_get($this->data, $field);
+            $present = $value !== null && $value !== '' && $value !== [];
+            $names = array_map(fn ($r) => is_string($r) ? explode(':', $r, 2)[0] : '', $rules);
+            if (!$present && in_array('nullable', $names, true)) continue;
+            foreach ($rules as $rule) {
+                if ($rule instanceof \Closure) { $rule($field, $value, fn ($m) => $this->fail($field, 'custom', [], $m)); continue; }
+                if (is_object($rule) && method_exists($rule, 'validate')) { $rule->validate($field, $value, fn ($m) => $this->fail($field, 'custom', [], $m)); continue; }
+                [$name, $param] = array_pad(explode(':', $rule, 2), 2, null);
+                $params = $param === null ? [] : str_getcsv($param, ',', '"', '\\');
+                if ($name === 'required' && !$present) { $this->fail($field, 'required'); break; }
+                if (!$present && !in_array($name, ['required', 'accepted'], true)) continue;
+                if (!$this->check($name, $field, $value, $params, $rules)) {
+                    $this->fail($field, $name, $params, null, $value, $rules);
+                    if (in_array('bail', $names, true)) break;
+                }
+            }
+        }
+    }
+    protected function isNumericField(array $rules): bool { foreach ($rules as $r) if (in_array($r, ['numeric', 'integer'], true)) return true; return false; }
+    protected function size($value, array $rules)
+    {
+        if (is_array($value)) return count($value);
+        if ($this->isNumericField($rules) && is_numeric($value)) return $value + 0;
+        return mb_strlen((string) $value);
+    }
+    protected function check(string $name, string $field, $value, array $p, array $rules): bool
+    {
+        return match ($name) {
+            'required', 'nullable', 'bail', 'sometimes' => true,
+            'string' => is_string($value),
+            'integer', 'int' => filter_var($value, FILTER_VALIDATE_INT) !== false,
+            'numeric' => is_numeric($value),
+            'boolean', 'bool' => in_array($value, [true, false, 0, 1, '0', '1'], true),
+            'array' => is_array($value),
+            'email' => filter_var($value, FILTER_VALIDATE_EMAIL) !== false,
+            'url' => filter_var($value, FILTER_VALIDATE_URL) !== false,
+            'alpha' => (bool) preg_match('/^[\pL\pM]+$/u', (string) $value),
+            'alpha_num' => (bool) preg_match('/^[\pL\pM\pN]+$/u', (string) $value),
+            'alpha_dash' => (bool) preg_match('/^[\pL\pM\pN_-]+$/u', (string) $value),
+            'min' => $this->size($value, $rules) >= $p[0],
+            'max' => $this->size($value, $rules) <= $p[0],
+            'between' => $this->size($value, $rules) >= $p[0] && $this->size($value, $rules) <= $p[1],
+            'size' => $this->size($value, $rules) == $p[0],
+            'in' => in_array((string) $value, $p, true),
+            'not_in' => !in_array((string) $value, $p, true),
+            'confirmed' => ($this->data[$field . '_confirmation'] ?? null) === $value,
+            'same' => ($this->data[$p[0]] ?? null) === $value,
+            'different' => ($this->data[$p[0]] ?? null) !== $value,
+            'accepted' => in_array($value, ['yes', 'on', 1, '1', true, 'true'], true),
+            'regex' => (bool) preg_match($p[0], (string) $value),
+            'unique' => !DB::table($p[0])->where($p[1] ?? $field, $value)->when(isset($p[2]), fn ($q) => $q->where('id', '!=', $p[2]))->exists(),
+            'exists' => DB::table($p[0])->where($p[1] ?? $field, $value)->exists(),
+            default => isset(static::$customRules[$name]) ? (bool) (static::$customRules[$name])($field, $value, $p) : true,
+        };
+    }
+    protected function fail(string $field, string $rule, array $p = [], ?string $custom = null, $value = null, array $rules = []): void
+    {
+        $attr = $this->attributes[$field] ?? str_replace('_', ' ', $field);
+        $numeric = $this->isNumericField($rules);
+        $kind = is_array($value) ? 'array' : ($numeric ? 'numeric' : 'string');
+        $default = match ($rule) {
+            'required' => 'The :attribute field is required.',
+            'string' => 'The :attribute field must be a string.',
+            'integer', 'int' => 'The :attribute field must be an integer.',
+            'numeric' => 'The :attribute field must be a number.',
+            'boolean', 'bool' => 'The :attribute field must be true or false.',
+            'array' => 'The :attribute field must be an array.',
+            'email' => 'The :attribute field must be a valid email address.',
+            'url' => 'The :attribute field must be a valid URL.',
+            'alpha' => 'The :attribute field must only contain letters.',
+            'alpha_num' => 'The :attribute field must only contain letters and numbers.',
+            'alpha_dash' => 'The :attribute field must only contain letters, numbers, dashes, and underscores.',
+            'min' => ['string' => 'The :attribute field must be at least :min characters.', 'numeric' => 'The :attribute field must be at least :min.', 'array' => 'The :attribute field must have at least :min items.'][$kind],
+            'max' => ['string' => 'The :attribute field must not be greater than :max characters.', 'numeric' => 'The :attribute field must not be greater than :max.', 'array' => 'The :attribute field must not have more than :max items.'][$kind],
+            'between' => 'The :attribute field must be between :min and :max' . ($kind === 'string' ? ' characters.' : '.'),
+            'size' => 'The :attribute field must be :size' . ($kind === 'string' ? ' characters.' : '.'),
+            'in', 'not_in', 'exists' => 'The selected :attribute is invalid.',
+            'confirmed' => 'The :attribute field confirmation does not match.',
+            'same' => 'The :attribute field must match :other.',
+            'different' => 'The :attribute field and :other must be different.',
+            'accepted' => 'The :attribute field must be accepted.',
+            'regex' => 'The :attribute field format is invalid.',
+            'unique' => 'The :attribute has already been taken.',
+            default => 'The :attribute field is invalid.',
+        };
+        $msg = $custom ?? $this->messages["$field.$rule"] ?? $this->messages[$rule] ?? $default;
+        $repl = [':attribute' => $attr, ':min' => $p[0] ?? '', ':max' => $rule === 'between' ? ($p[1] ?? '') : ($p[0] ?? ''), ':size' => $p[0] ?? '', ':other' => $p[0] ?? '', ':input' => is_scalar($value) ? (string) $value : ''];
+        $this->errors->add($field, strtr($msg, $repl));
+    }
+}
+function validator(array $data = [], array $rules = [], array $messages = []): Validator { return Validator::make($data, $rules, $messages); }
+
+/* ------------------------------------------------------------------ HTTP */
+
+class HttpException extends \RuntimeException
+{
+    public function __construct(public int $statusCode, string $message = '', public array $headers = []) { parent::__construct($message); }
+    public function getStatusCode(): int { return $this->statusCode; }
+}
+class NotFoundHttpException extends HttpException { public function __construct(string $m = 'Not Found') { parent::__construct(404, $m); } }
+
+function abort(int $code, string $message = '', array $headers = []): never
+{
+    throw new HttpException($code, $message ?: (HttpResponse::$texts[$code] ?? 'Error'), $headers);
+}
+function abort_if($condition, int $code, string $message = ''): void { if ($condition) abort($code, $message); }
+function abort_unless($condition, int $code, string $message = ''): void { if (!$condition) abort($code, $message); }
+
+class Request
+{
+    public array $routeParams = [];
+    public ?RouteDef $route = null;
+    public array $attributes = [];
+
+    public function __construct(public string $method = 'GET', public string $path = '/', public array $query = [], public array $request = [], public array $headers = [], public string $host = 'localhost', public string $scheme = 'http') {}
+
+    public static function create(string $uri, string $method = 'GET', array $parameters = [], array $headers = []): static
+    {
+        $parts = parse_url($uri);
+        $host = $parts['host'] ?? 'localhost';
+        if (isset($parts['port'])) $host .= ':' . $parts['port'];
+        $path = '/' . ltrim($parts['path'] ?? '/', '/');
+        parse_str($parts['query'] ?? '', $query);
+        $method = strtoupper($method);
+        $isGet = in_array($method, ['GET', 'HEAD'], true);
+        return new static($method, $path, $isGet ? array_merge($query, $parameters) : $query, $isGet ? [] : $parameters, array_change_key_case($headers, CASE_LOWER), $host, $parts['scheme'] ?? 'http');
+    }
+    public function method(): string { return $this->method; }
+    public function isMethod(string $m): bool { return strtoupper($m) === $this->method; }
+    public function path(): string { $p = trim($this->path, '/'); return $p === '' ? '/' : $p; }
+    public function url(): string { return $this->scheme . '://' . $this->host . rtrim($this->path, '/'); }
+    public function fullUrl(): string { return $this->url() . ($this->query ? '?' . http_build_query($this->query) : ''); }
+    public function getHost(): string { return explode(':', $this->host)[0]; }
+    public function host(): string { return $this->getHost(); }
+    public function getHttpHost(): string { return $this->host; }
+    public function all(): array { return array_merge($this->query, $this->request); }
+    public function input(?string $key = null, $default = null) { return $key === null ? $this->all() : data_get($this->all(), $key, $default); }
+    public function query(?string $key = null, $default = null) { return $key === null ? $this->query : ($this->query[$key] ?? $default); }
+    public function get(string $key, $default = null) { return $this->input($key, $default); }
+    public function only(...$keys): array { $keys = is_array($keys[0] ?? null) ? $keys[0] : $keys; return array_intersect_key($this->all(), array_flip($keys)); }
+    public function except(...$keys): array { $keys = is_array($keys[0] ?? null) ? $keys[0] : $keys; return array_diff_key($this->all(), array_flip($keys)); }
+    public function has($key): bool { foreach ((array) $key as $k) if (!array_key_exists($k, $this->all())) return false; return true; }
+    public function filled(string $key): bool { $v = $this->input($key); return $v !== null && $v !== ''; }
+    public function missing(string $key): bool { return !$this->has($key); }
+    public function boolean(string $key, bool $default = false): bool { return filter_var($this->input($key, $default), FILTER_VALIDATE_BOOLEAN); }
+    public function integer(string $key, int $default = 0): int { return (int) $this->input($key, $default); }
+    public function string(string $key, string $default = ''): string { return (string) $this->input($key, $default); }
+    public function merge(array $input): static { $this->request = array_merge($this->request, $input); return $this; }
+    public function header(?string $key = null, $default = null) { return $key === null ? $this->headers : ($this->headers[strtolower($key)] ?? $default); }
+    public function bearerToken(): ?string { $h = $this->header('authorization', ''); return str_starts_with($h, 'Bearer ') ? substr($h, 7) : null; }
+    public function expectsJson(): bool { return str_contains($this->header('accept', ''), 'json'); }
+    public function user(): ?Model { return auth()->user(); }
+    public function route(?string $param = null, $default = null) { return $param === null ? $this->route : ($this->routeParams[$param] ?? $default); }
+    public function routeIs(...$patterns): bool { $n = $this->route?->getName(); if (!$n) return false; foreach ($patterns as $p) if (Str::is($p, $n)) return true; return false; }
+    public function is(...$patterns): bool { $path = $this->path() === '/' ? '/' : $this->path(); foreach ($patterns as $p) if (Str::is(trim($p, '/') ?: '/', $path)) return true; return false; }
+    public function validate(array $rules, array $messages = []): array { return Validator::make($this->all(), $rules, $messages)->validate(); }
+    public function __get($key) { return $this->routeParams[$key] ?? $this->input($key); }
+    public function __isset($key) { return isset($this->routeParams[$key]) || $this->has($key); }
+}
+
+class HttpResponse
+{
+    public static array $texts = [200 => 'OK', 201 => 'Created', 204 => 'No Content', 301 => 'Moved Permanently', 302 => 'Found', 400 => 'Bad Request', 401 => 'Unauthorized', 403 => 'Forbidden', 404 => 'Not Found', 405 => 'Method Not Allowed', 419 => 'Page Expired', 422 => 'Unprocessable Content', 429 => 'Too Many Requests', 500 => 'Internal Server Error', 503 => 'Service Unavailable'];
+    public array $headers = [];
+    public function __construct(public $content = '', public int $status = 200, array $headers = []) { $this->headers = $headers; }
+    public function getStatusCode(): int { return $this->status; }
+    public function status(): int { return $this->status; }
+    public function getContent(): string { return (string) $this->content; }
+    public function content(): string { return $this->getContent(); }
+    public function header(string $k, string $v): static { $this->headers[$k] = $v; return $this; }
+    public function withHeaders(array $h): static { $this->headers = array_merge($this->headers, $h); return $this; }
+    public function isOk(): bool { return $this->status === 200; }
+    public function isSuccessful(): bool { return $this->status >= 200 && $this->status < 300; }
+    public function isRedirect(): bool { return $this->status >= 300 && $this->status < 400; }
+    public function isForbidden(): bool { return $this->status === 403; }
+    public function isNotFound(): bool { return $this->status === 404; }
+    public function statusText(): string { return static::$texts[$this->status] ?? ''; }
+    public function json() { return json_decode($this->getContent(), true); }
+    public function __toString(): string
+    {
+        $head = "HTTP/1.1 {$this->status} " . $this->statusText();
+        foreach ($this->headers as $k => $v) $head .= "\n$k: $v";
+        return $head . "\n\n" . $this->getContent();
+    }
+}
+class JsonResponse extends HttpResponse
+{
+    public function __construct($data = [], int $status = 200, array $headers = [])
+    {
+        parent::__construct(json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE), $status, array_merge(['Content-Type' => 'application/json'], $headers));
+    }
+}
+class RedirectResponse extends HttpResponse
+{
+    public array $session = [];
+    public function __construct(public string $targetUrl, int $status = 302) { parent::__construct('', $status, ['Location' => $targetUrl]); }
+    public function with($key, $value = null): static { $this->session = array_merge($this->session, is_array($key) ? $key : [$key => $value]); return $this; }
+    public function withErrors($errors): static { return $this->with('errors', $errors); }
+    public function getTargetUrl(): string { return $this->targetUrl; }
+}
+class ResponseFactory
+{
+    public function make($content = '', int $status = 200, array $headers = []): HttpResponse { return new HttpResponse($content, $status, $headers); }
+    public function json($data = [], int $status = 200, array $headers = []): JsonResponse { return new JsonResponse($data, $status, $headers); }
+    public function noContent(int $status = 204): HttpResponse { return new HttpResponse('', $status); }
+    public function view(string $view, array $data = [], int $status = 200): HttpResponse { return new HttpResponse(view($view, $data)->render(), $status); }
+}
+function response($content = null, int $status = 200, array $headers = [])
+{
+    return func_num_args() === 0 ? new ResponseFactory() : new HttpResponse($content ?? '', $status, $headers);
+}
+class Redirector
+{
+    public function to(string $path, int $status = 302): RedirectResponse { return new RedirectResponse($path, $status); }
+    public function route(string $name, $params = []): RedirectResponse { return new RedirectResponse(route($name, $params)); }
+    public function back(): RedirectResponse { return new RedirectResponse('back'); }
+    public function intended(string $default = '/'): RedirectResponse { return new RedirectResponse($default); }
+}
+function redirect(?string $to = null, int $status = 302) { return $to === null ? new Redirector() : new RedirectResponse($to, $status); }
+function back(): RedirectResponse { return new RedirectResponse('back'); }
+
+class RouteDef
+{
+    public array $middleware = [];
+    public array $excluded = [];
+    public array $wheres = [];
+    public ?string $name = null;
+    public ?string $domain = null;
+    public array $parameters = [];
+
+    public function __construct(public array $methods, public string $uri, public $action) {}
+    public function name(string $name): static { $this->name = ($this->name ?? '') . $name; Router::instance()->refreshNames(); return $this; }
+    public function getName(): ?string { return $this->name; }
+    public function middleware($m): static { $this->middleware = array_merge($this->middleware, (array) $m); return $this; }
+    public function withoutMiddleware($m): static { $this->excluded = array_merge($this->excluded, (array) $m); return $this; }
+    public function where($name, ?string $expression = null): static { foreach (is_array($name) ? $name : [$name => $expression] as $k => $v) $this->wheres[$k] = $v; return $this; }
+    public function whereNumber(string $p): static { return $this->where($p, '[0-9]+'); }
+    public function whereAlpha(string $p): static { return $this->where($p, '[a-zA-Z]+'); }
+    public function domain(string $d): static { $this->domain = $d; return $this; }
+    public function uri(): string { return $this->uri; }
+    public function gatherMiddleware(): array { return array_values(array_filter($this->middleware, fn ($m) => !in_array($m, $this->excluded, true))); }
+    public function parameter(string $k, $default = null) { return $this->parameters[$k] ?? $default; }
+
+    public function matches(Request $request): ?array
+    {
+        $params = [];
+        if ($this->domain !== null) {
+            $hostRegex = '#^' . preg_replace_callback('/\\\{(\w+)\\\}/', fn ($m) => '(?P<' . $m[1] . '>[^.]+)', preg_quote($this->domain, '#')) . '$#';
+            if (!preg_match($hostRegex, $request->getHost(), $hm)) return null;
+            foreach ($hm as $k => $v) if (is_string($k)) $params[$k] = $v;
+        }
+        $uri = '/' . trim($this->uri, '/');
+        $regex = preg_replace_callback('#/\{(\w+)(\?)?\}#', function ($m) {
+            $pattern = $this->wheres[$m[1]] ?? '[^/]+';
+            return !empty($m[2]) ? '(?:/(?P<' . $m[1] . '>' . $pattern . '))?' : '/(?P<' . $m[1] . '>' . $pattern . ')';
+        }, $uri);
+        $path = '/' . trim($request->path, '/');
+        if (!preg_match('#^' . ($regex === '/' ? '/' : $regex) . '$#', $path, $m)) return null;
+        foreach ($m as $k => $v) if (is_string($k) && $v !== '') $params[$k] = $v;
+        return $params;
+    }
+}
+
+class RouteRegistrar
+{
+    protected array $attributes = [];
+    public function __construct(protected Router $router) {}
+    public function middleware($m): static { $this->attributes['middleware'] = array_merge($this->attributes['middleware'] ?? [], (array) $m); return $this; }
+    public function prefix(string $p): static { $this->attributes['prefix'] = $p; return $this; }
+    public function name(string $n): static { $this->attributes['as'] = $n; return $this; }
+    public function as(string $n): static { return $this->name($n); }
+    public function domain(string $d): static { $this->attributes['domain'] = $d; return $this; }
+    public function controller(string $c): static { $this->attributes['controller'] = $c; return $this; }
+    public function group(\Closure|string $routes): void { $this->router->group($this->attributes, $routes); }
+    public function __call($m, $a) { return $this->router->group($this->attributes, fn () => null) ?? $this->router->addRoute(strtoupper($m), ...$a); }
+}
+
+class Router
+{
+    protected static ?Router $instance = null;
+    public array $routes = [];
+    public array $named = [];
+    public array $groupStack = [];
+    public array $aliases = [];
+    public array $groups = [];
+    public array $global = [];
+    public bool $trace = true;
+
+    public static function instance(): static { return static::$instance ??= new static(); }
+
+    public function addRoute($methods, string $uri, $action = null): RouteDef
+    {
+        $methods = array_map('strtoupper', (array) $methods);
+        if (in_array('GET', $methods, true)) $methods[] = 'HEAD';
+        $attrs = $this->mergedGroupAttributes();
+        $full = '/' . trim(trim($attrs['prefix'] ?? '', '/') . '/' . trim($uri, '/'), '/');
+        if (is_string($action) && isset($attrs['controller']) && !str_contains($action, '@') && !class_exists($action)) $action = [$attrs['controller'], $action];
+        $route = new RouteDef($methods, $full, $action);
+        $route->middleware($attrs['middleware'] ?? []);
+        if (isset($attrs['as'])) $route->name = $attrs['as'];
+        if (isset($attrs['domain'])) $route->domain = $attrs['domain'];
+        $this->routes[] = $route;
+        return $route;
+    }
+    protected function mergedGroupAttributes(): array
+    {
+        $out = [];
+        foreach ($this->groupStack as $g) {
+            if (isset($g['middleware'])) $out['middleware'] = array_merge($out['middleware'] ?? [], (array) $g['middleware']);
+            if (isset($g['prefix'])) $out['prefix'] = trim(($out['prefix'] ?? '') . '/' . trim($g['prefix'], '/'), '/');
+            if (isset($g['as'])) $out['as'] = ($out['as'] ?? '') . $g['as'];
+            foreach (['domain', 'controller'] as $k) if (isset($g[$k])) $out[$k] = $g[$k];
+        }
+        return $out;
+    }
+    public function group(array $attributes, $routes): void
+    {
+        $this->groupStack[] = $attributes;
+        if ($routes instanceof \Closure) $routes($this);
+        array_pop($this->groupStack);
+    }
+    public function refreshNames(): void { $this->named = []; foreach ($this->routes as $r) if ($r->name) $this->named[$r->name] = $r; }
+    public function aliasMiddleware(string $name, $class): static { $this->aliases[$name] = $class; return $this; }
+    public function middlewareGroup(string $name, array $mw): static { $this->groups[$name] = $mw; return $this; }
+    public function pushMiddlewareToGroup(string $group, $mw): static { $this->groups[$group][] = $mw; return $this; }
+    public function getRoutes(): array { return $this->routes; }
+    public function has(string $name): bool { $this->refreshNames(); return isset($this->named[$name]); }
+
+    public function findRoute(Request $request): array
+    {
+        $allowed = [];
+        foreach ($this->routes as $route) {
+            $params = $route->matches($request);
+            if ($params === null) continue;
+            if (!in_array($request->method, $route->methods, true)) { $allowed = array_merge($allowed, $route->methods); continue; }
+            return [$route, $params];
+        }
+        if ($allowed) throw new HttpException(405, 'The ' . $request->method . ' method is not supported for route ' . $request->path() . '. Supported methods: ' . implode(', ', array_unique($allowed)) . '.');
+        throw new NotFoundHttpException('The route ' . $request->path() . ' could not be found.');
+    }
+
+    /** Expand aliases and groups into [className|Closure, params[]] pairs. */
+    public function resolveMiddleware(array $list): array
+    {
+        $out = [];
+        foreach ($list as $m) {
+            if ($m instanceof \Closure) { $out[] = [$m, [], 'closure']; continue; }
+            [$name, $params] = array_pad(explode(':', $m, 2), 2, null);
+            if (isset($this->groups[$name])) { $out = array_merge($out, $this->resolveMiddleware($this->groups[$name])); continue; }
+            $class = $this->aliases[$name] ?? $name;
+            if (!class_exists($class)) throw new BindingResolutionException("Middleware [$name] is not registered. Register it with Route::aliasMiddleware('$name', YourMiddleware::class)");
+            $out[] = [$class, $params === null ? [] : explode(',', $params), $m];
+        }
+        return $out;
+    }
+
+    public function dispatch(Request $request): HttpResponse
+    {
+        app()->instance(Request::class, $request);
+        [$route, $params] = $this->findRoute($request);
+        $request->route = $route;
+        $request->routeParams = $params;
+        $route->parameters = $params;
+        if ($this->trace) lab_trace('Router: matched ' . implode('|', array_diff($route->methods, ['HEAD'])) . ' ' . $route->uri . ($route->name ? " (name: {$route->name})" : '') . ($params ? ' with ' . json_encode($params, JSON_UNESCAPED_SLASHES) : ''), 'step');
+        $middleware = $this->resolveMiddleware(array_merge($this->global, $route->gatherMiddleware()));
+        return (new Pipeline())->send($request)->through($middleware)->then(fn (Request $req) => $this->toResponse($this->runAction($route, $req)));
+    }
+
+    protected function runAction(RouteDef $route, Request $request)
+    {
+        $action = $route->action;
+        if (is_string($action) && str_contains($action, '@')) $action = explode('@', $action, 2);
+        if (is_string($action) && class_exists($action)) $action = [$action, '__invoke'];
+        if (is_array($action)) {
+            $controller = is_string($action[0]) ? app($action[0]) : $action[0];
+            $ref = new \ReflectionMethod($controller, $action[1]);
+            $callable = [$controller, $action[1]];
+            if ($this->trace) lab_trace('Controller: ' . class_basename($controller) . '@' . $action[1], 'step');
+        } else {
+            $ref = new \ReflectionFunction($action);
+            $callable = $action;
+        }
+        $args = $this->bindParameters($ref->getParameters(), $request);
+        return $callable(...$args);
+    }
+
+    /** Resolve one {param} to its model early, for 'can:ability,param' (real Laravel: SubstituteBindings runs before it). */
+    public function bindRouteParameter(Request $request, string $name)
+    {
+        $value = $request->routeParams[$name] ?? null;
+        if ($value === null || $value instanceof Model || !$request->route) return $value;
+        $action = $request->route->action;
+        if (is_string($action) && str_contains($action, '@')) $action = explode('@', $action, 2);
+        if (is_string($action) && class_exists($action)) $action = [$action, '__invoke'];
+        $ref = is_array($action) ? new \ReflectionMethod($action[0], $action[1]) : new \ReflectionFunction($action);
+        foreach ($ref->getParameters() as $p) {
+            $type = $p->getType();
+            if ($p->getName() !== $name || !$type instanceof \ReflectionNamedType || !is_subclass_of($type->getName(), Model::class)) continue;
+            $class = $type->getName();
+            $model = $class::query()->find($value) ?? throw new ModelNotFoundException("No query results for model [$class] $value");
+            if ($this->trace) lab_trace("Route model binding: {" . $name . "} = $value → " . class_basename($class) . "::find($value)", 'step');
+            return $request->routeParams[$name] = $model;
+        }
+        return $value;
+    }
+
+    /** Dependency injection + route-model binding for the controller/closure parameters. */
+    protected function bindParameters(array $params, Request $request): array
+    {
+        $args = [];
+        $routeParams = $request->routeParams;
+        foreach ($params as $p) {
+            $name = $p->getName();
+            $type = $p->getType();
+            $typeName = $type instanceof \ReflectionNamedType && !$type->isBuiltin() ? $type->getName() : null;
+            if ($typeName && is_a($typeName, Request::class, true)) { $args[] = $request; continue; }
+            if ($typeName && array_key_exists($name, $routeParams) && $routeParams[$name] instanceof $typeName) { $args[] = $routeParams[$name]; unset($routeParams[$name]); continue; }
+            if ($typeName && is_subclass_of($typeName, Model::class) && array_key_exists($name, $routeParams)) {
+                $model = $typeName::query()->find($routeParams[$name]);
+                if (!$model) throw new ModelNotFoundException("No query results for model [$typeName] {$routeParams[$name]}");
+                if ($this->trace) lab_trace("Route model binding: {" . $name . "} = {$routeParams[$name]} → " . class_basename($typeName) . "::find({$routeParams[$name]})", 'step');
+                $request->routeParams[$name] = $model;
+                $args[] = $model;
+                unset($routeParams[$name]);
+                continue;
+            }
+            if (array_key_exists($name, $routeParams)) { $args[] = $routeParams[$name]; unset($routeParams[$name]); continue; }
+            if ($typeName) { $args[] = app($typeName); continue; }
+            if ($p->isDefaultValueAvailable()) { $args[] = $p->getDefaultValue(); continue; }
+            if ($routeParams) { $args[] = array_shift($routeParams); continue; }
+            $args[] = null;
+        }
+        return $args;
+    }
+
+    public function toResponse($result): HttpResponse
+    {
+        if ($result instanceof HttpResponse) return $result;
+        if ($result instanceof View) return new HttpResponse($result->render());
+        if (is_array($result) || $result instanceof Collection || $result instanceof Model || $result instanceof \JsonSerializable) return new JsonResponse($result);
+        return new HttpResponse((string) ($result ?? ''));
+    }
+
+    public function url(string $name, $params = []): string
+    {
+        $this->refreshNames();
+        $route = $this->named[$name] ?? throw new \InvalidArgumentException("Route [$name] not defined.");
+        $params = is_array($params) ? $params : [$params];
+        $uri = preg_replace_callback('/\{(\w+)\??\}/', function ($m) use (&$params) {
+            if (array_key_exists($m[1], $params)) { $v = $params[$m[1]]; unset($params[$m[1]]); }
+            elseif ($params && array_key_exists(0, $params)) $v = array_shift($params);
+            else return '';
+            return $v instanceof Model ? $v->getKey() : $v;
+        }, $route->uri);
+        $uri = '/' . trim(preg_replace('#/+#', '/', $uri), '/');
+        $query = array_filter($params, 'is_string', ARRAY_FILTER_USE_KEY);
+        return $uri . ($query ? '?' . http_build_query($query) : '');
+    }
+}
+
+class Route
+{
+    public static function __callStatic($method, $args)
+    {
+        $r = Router::instance();
+        $verbs = ['get', 'post', 'put', 'patch', 'delete', 'options'];
+        if (in_array($method, $verbs, true)) return $r->addRoute(strtoupper($method), ...$args);
+        if ($method === 'any') return $r->addRoute(['GET', 'POST', 'PUT', 'PATCH', 'DELETE'], ...$args);
+        if ($method === 'match') return $r->addRoute(...$args);
+        if (in_array($method, ['middleware', 'prefix', 'name', 'as', 'domain', 'controller'], true)) return (new RouteRegistrar($r))->{$method}(...$args);
+        if ($method === 'group') { $r->group(...$args); return null; }
+        if ($method === 'view') return $r->addRoute('GET', $args[0], fn () => view($args[1], $args[2] ?? []));
+        if ($method === 'redirect') return $r->addRoute('GET', $args[0], fn () => redirect($args[1], $args[2] ?? 302));
+        if ($method === 'dispatch') return Kernel::handle($args[0]);
+        if ($method === 'globalMiddleware') { $r->global = array_merge($r->global, (array) $args[0]); return null; }
+        if ($method === 'current') return app(Request::class)->route;
+        if ($method === 'currentRouteName') return app(Request::class)->route?->getName();
+        return $r->{$method}(...$args);
+    }
+}
+/* `Route` the facade and `Route` the route object share a name in real Laravel (different namespaces).
+   Here the facade lives in the Route class itself via __callStatic on a subclass alias. */
+
+function route(string $name, $params = []): string { return Router::instance()->url($name, $params); }
+function url(string $path = ''): string { return 'http://localhost/' . ltrim($path, '/'); }
+
+class Pipeline
+{
+    protected $passable;
+    protected array $pipes = [];
+    public function send($passable): static { $this->passable = $passable; return $this; }
+    public function through(array $pipes): static { $this->pipes = $pipes; return $this; }
+    public function then(\Closure $destination)
+    {
+        $pipeline = array_reduce(array_reverse($this->pipes), function ($next, $pipe) {
+            return function ($passable) use ($next, $pipe) {
+                if (is_array($pipe)) { [$class, $params, $label] = $pipe; }
+                else { $class = $pipe; $params = []; $label = is_string($pipe) ? $pipe : 'closure'; }
+                $short = $class instanceof \Closure ? 'closure middleware' : (is_object($class) ? class_basename($class) : class_basename($class));
+                $named = is_string($label) && $label !== 'closure' && $label !== $class ? "'$label' ($short)" : $short;
+                if (Router::instance()->trace && $passable instanceof Request) lab_trace("→ middleware $named", 'step');
+                if ($class instanceof \Closure) $result = $class($passable, $next, ...$params);
+                else { $obj = is_object($class) ? $class : app($class); $result = $obj->handle($passable, $next, ...$params); }
+                if (Router::instance()->trace && $passable instanceof Request) {
+                    $status = $result instanceof HttpResponse ? $result->getStatusCode() : '?';
+                    lab_trace("← $named returned $status", $status !== '?' && $status >= 400 ? 'deny' : 'step');
+                }
+                return $result;
+            };
+        }, $destination);
+        return $pipeline($this->passable);
+    }
+    public function thenReturn() { return $this->then(fn ($p) => $p); }
+}
+
+/** Turns exceptions into HTTP responses, like app/Exceptions/Handler + bootstrap/app.php. */
+class Kernel
+{
+    public static array $renderers = [];
+    public static function renderUsing(string $class, \Closure $cb): void { static::$renderers[$class] = $cb; }
+
+    public static function handle(Request $request): HttpResponse
+    {
+        try {
+            return Router::instance()->dispatch($request);
+        } catch (\Throwable $e) {
+            return static::render($e, $request);
+        }
+    }
+    public static function render(\Throwable $e, Request $request): HttpResponse
+    {
+        foreach (static::$renderers as $class => $cb) if ($e instanceof $class) { $r = $cb($e, $request); if ($r) return Router::instance()->toResponse($r); }
+        if ($e instanceof ValidationException) {
+            lab_trace('ValidationException → 422 with the error messages', 'deny');
+            return new JsonResponse(['message' => $e->getMessage(), 'errors' => $e->errors()], 422);
+        }
+        $status = method_exists($e, 'getStatusCode') ? $e->getStatusCode() : 500;
+        $msg = $e->getMessage() ?: (HttpResponse::$texts[$status] ?? 'Error');
+        if ($e instanceof AuthenticationException) $msg = $e->getMessage() ?: 'Unauthenticated.';
+        lab_trace(class_basename($e) . " → HTTP $status" . ($status === 500 ? ': ' . $e->getMessage() : ''), 'deny');
+        return new HttpResponse($status === 500 ? 'Server Error: ' . get_class($e) . ': ' . $e->getMessage() : $msg, $status);
+    }
+}
+
+/** Built-in middleware */
+class Authenticate
+{
+    public function handle(Request $request, \Closure $next, ...$guards)
+    {
+        if (!auth()->check()) throw new AuthenticationException('Unauthenticated.');
+        return $next($request);
+    }
+}
+class RedirectIfAuthenticated
+{
+    public function handle(Request $request, \Closure $next) { return auth()->check() ? redirect('/home') : $next($request); }
+}
+class Authorize
+{
+    public function handle(Request $request, \Closure $next, string $ability, ...$models)
+    {
+        $args = array_map(fn ($m) => isset($request->routeParams[$m]) ? Router::instance()->bindRouteParameter($request, $m) : (class_exists($m) ? $m : null), $models);
+        Gate::authorize($ability, array_values(array_filter($args, fn ($a) => $a !== null)));
+        return $next($request);
+    }
+}
+Router::instance()->aliasMiddleware('auth', Authenticate::class)->aliasMiddleware('guest', RedirectIfAuthenticated::class)->aliasMiddleware('can', Authorize::class);
+
+/** Send a fake HTTP request through the app and print a one-line summary. Returns the response. */
+function lab_visit(string $uri, string $method = 'GET', array $data = [], array $headers = []): HttpResponse
+{
+    $request = Request::create($uri, $method, $data, $headers);
+    lab_trace("Request: $method $uri", 'event');
+    $response = Kernel::handle($request);
+    $body = $response->getContent();
+    if ($response instanceof RedirectResponse) $body = '→ redirect to ' . $response->getTargetUrl();
+    echo "$method " . $uri . '  →  ' . $response->getStatusCode() . ' ' . $response->statusText() . ($body !== '' ? "\n   " . str_replace("\n", "\n   ", $body) : '') . "\n";
+    return $response;
+}
+
+/* --------------------------------------------------------------- Blade */
+
+class BladeLoop
+{
+    public int $index = -1;
+    public int $iteration = 0;
+    public int $count;
+    public bool $first = true;
+    public bool $last = false;
+    public bool $even = false;
+    public bool $odd = true;
+    public int $remaining;
+    public ?BladeLoop $parent;
+    public int $depth;
+    public function __construct($items, ?BladeLoop $parent = null)
+    {
+        $this->count = is_countable($items) ? count($items) : 0;
+        $this->remaining = $this->count;
+        $this->parent = $parent;
+        $this->depth = $parent ? $parent->depth + 1 : 1;
+    }
+    public function tick(): void
+    {
+        $this->index++; $this->iteration++;
+        $this->first = $this->index === 0;
+        $this->last = $this->iteration === $this->count;
+        $this->even = $this->iteration % 2 === 0;
+        $this->odd = !$this->even;
+        $this->remaining = $this->count - $this->iteration;
+    }
+}
+
+class HtmlString
+{
+    public function __construct(protected string $html) {}
+    public function toHtml(): string { return $this->html; }
+    public function __toString(): string { return $this->html; }
+}
+
+class Blade
+{
+    public static array $directives = [];
+    public static array $conditions = [];
+    protected static array $forelse = [];
+    protected static int $counter = 0;
+
+    public static function directive(string $name, callable $handler): void { static::$directives[$name] = $handler; }
+    /** Blade::if('admin', fn () => ...) gives you @admin / @elseadmin / @endadmin / @unlessadmin */
+    public static function if(string $name, callable $cb): void
+    {
+        static::$conditions[$name] = $cb;
+        static::directive($name, fn ($e) => "<?php if (Blade::check('$name'" . ($e !== '' && $e !== null ? ", $e" : '') . ')): ?>');
+        static::directive('else' . $name, fn ($e) => "<?php elseif (Blade::check('$name'" . ($e !== '' && $e !== null ? ", $e" : '') . ')): ?>');
+        static::directive('unless' . $name, fn ($e) => "<?php if (! Blade::check('$name'" . ($e !== '' && $e !== null ? ", $e" : '') . ')): ?>');
+        static::directive('end' . $name, fn () => '<?php endif; ?>');
+    }
+    public static function check(string $name, ...$args): bool { return (bool) (static::$conditions[$name])(...$args); }
+
+    public static function compileString(string $value): string { return static::compile($value); }
+
+    /** Blade template → plain PHP. Exactly what Laravel caches in storage/framework/views. */
+    public static function compile(string $value): string
+    {
+        static::$forelse = [];
+        // {{-- comments --}}
+        $value = preg_replace('/\{\{--(.*?)--\}\}/s', '', $value);
+        // @verbatim ... @endverbatim and @{{ }} escapes
+        $verbatim = [];
+        $value = preg_replace_callback('/@verbatim(.*?)@endverbatim/s', function ($m) use (&$verbatim) { $verbatim[] = $m[1]; return '@__verbatim' . (count($verbatim) - 1) . '__'; }, $value);
+        $value = preg_replace_callback('/@(\{\{.*?\}\})/s', function ($m) use (&$verbatim) { $verbatim[] = $m[1]; return '@__verbatim' . (count($verbatim) - 1) . '__'; }, $value);
+        // @php ... @endphp blocks
+        $value = preg_replace_callback('/(?<!@)@php(?!\s*\()(.*?)@endphp/s', fn ($m) => '<?php' . $m[1] . '?>', $value);
+        // directives (recursive regex for balanced parentheses, same as Laravel)
+        $value = preg_replace_callback('/\B@(@?\w+(?:::\w+)?)([ \t]*)(\( ( (?>[^()]+) | (?3) )* \))?/x', function ($m) {
+            if (str_starts_with($m[1], '@')) return $m[0] === '@@' . substr($m[1], 1) ? substr($m[0], 1) : substr($m[0], 1);
+            if (str_starts_with($m[1], '__verbatim')) return $m[0];
+            $expr = isset($m[3]) ? substr($m[3], 1, -1) : null;
+            $compiled = static::compileDirective($m[1], $expr);
+            if ($compiled === null) return $m[0];
+            return $compiled . (isset($m[3]) ? '' : $m[2]);
+        }, $value);
+        // echoes
+        $value = preg_replace_callback('/\{!!\s*(.+?)\s*!!\}/s', fn ($m) => '<?php echo ' . $m[1] . '; ?>', $value);
+        $value = preg_replace_callback('/\{\{\s*(.+?)\s*\}\}/s', fn ($m) => '<?php echo e(' . $m[1] . '); ?>', $value);
+        $value = preg_replace_callback('/@__verbatim(\d+)__/', fn ($m) => $verbatim[(int) $m[1]], $value);
+        return $value;
+    }
+
+    protected static function compileDirective(string $name, ?string $e): ?string
+    {
+        if (isset(static::$directives[$name])) return (static::$directives[$name])($e === null ? '' : $e);
+        switch ($name) {
+            case 'if': return "<?php if ($e): ?>";
+            case 'elseif': return "<?php elseif ($e): ?>";
+            case 'else': return '<?php else: ?>';
+            case 'endif': case 'endunless': case 'endisset': case 'endauth': case 'endguest':
+            case 'endcan': case 'endcannot': case 'endcanany': case 'endenv': case 'endproduction':
+                return '<?php endif; ?>';
+            case 'unless': return "<?php if (! ($e)): ?>";
+            case 'isset': return "<?php if (isset($e)): ?>";
+            case 'empty':
+                if ($e === null) {
+                    $id = array_pop(static::$forelse);
+                    return "<?php endforeach; \$loop = array_pop(\$__loopStack); if (\$__empty_$id): ?>";
+                }
+                return "<?php if (empty($e)): ?>";
+            case 'endempty': return '<?php endif; ?>';
+            case 'foreach':
+                [$items, $rest] = static::splitAs($e);
+                return "<?php \$__currentLoopData = $items; \$__loopStack[] = \$loop ?? null; \$loop = new BladeLoop(\$__currentLoopData, end(\$__loopStack) ?: null); foreach (\$__currentLoopData as $rest): \$loop->tick(); ?>";
+            case 'endforeach': return '<?php endforeach; $loop = array_pop($__loopStack); ?>';
+            case 'forelse':
+                $id = ++static::$counter;
+                static::$forelse[] = $id;
+                [$items, $rest] = static::splitAs($e);
+                return "<?php \$__empty_$id = true; \$__currentLoopData = $items; \$__loopStack[] = \$loop ?? null; \$loop = new BladeLoop(\$__currentLoopData, end(\$__loopStack) ?: null); foreach (\$__currentLoopData as $rest): \$__empty_$id = false; \$loop->tick(); ?>";
+            case 'endforelse': return '<?php endif; ?>';
+            case 'for': return "<?php for ($e): ?>";
+            case 'endfor': return '<?php endfor; ?>';
+            case 'while': return "<?php while ($e): ?>";
+            case 'endwhile': return '<?php endwhile; ?>';
+            case 'break': return $e ? "<?php if ($e) break; ?>" : '<?php break; ?>';
+            case 'continue': return $e ? "<?php if ($e) continue; ?>" : '<?php continue; ?>';
+            case 'php': return $e !== null ? "<?php $e; ?>" : null;
+            case 'can': return "<?php if (Gate::check($e)): ?>";
+            case 'elsecan': return "<?php elseif (Gate::check($e)): ?>";
+            case 'cannot': return "<?php if (Gate::denies($e)): ?>";
+            case 'elsecannot': return "<?php elseif (Gate::denies($e)): ?>";
+            case 'canany': return "<?php if (Gate::any($e)): ?>";
+            case 'auth': return '<?php if (auth()->check()): ?>';
+            case 'guest': return '<?php if (auth()->guest()): ?>';
+            case 'error':
+                return "<?php if (\$errors->has($e)): \$__msgOriginal = \$message ?? null; \$message = \$errors->first($e); ?>";
+            case 'enderror': return '<?php unset($message); if (isset($__msgOriginal)) { $message = $__msgOriginal; } endif; ?>';
+            case 'json': return "<?php echo json_encode($e); ?>";
+            case 'class': return "class=\"<?php echo Blade::classes($e); ?>\"";
+            case 'style': return "style=\"<?php echo Blade::styles($e); ?>\"";
+            case 'checked': return "<?php if ($e) echo 'checked'; ?>";
+            case 'selected': return "<?php if ($e) echo 'selected'; ?>";
+            case 'disabled': return "<?php if ($e) echo 'disabled'; ?>";
+            case 'readonly': return "<?php if ($e) echo 'readonly'; ?>";
+            case 'required': return $e !== null ? "<?php if ($e) echo 'required'; ?>" : null;
+            case 'csrf': return '<input type="hidden" name="_token" value="lab-csrf-token">';
+            case 'method': return "<input type=\"hidden\" name=\"_method\" value=\"<?php echo $e; ?>\">";
+            case 'include': return "<?php echo View::make($e, get_defined_vars(), true)->render(); ?>";
+            case 'dump': return "<?php dump($e); ?>";
+            case 'dd': return "<?php dd($e); ?>";
+            case 'env': return '<?php if (false): ?>';
+            case 'production': return '<?php if (false): ?>';
+        }
+        return null;
+    }
+    protected static function splitAs(string $e): array
+    {
+        if (!preg_match('/^(.+?)\s+as\s+(.+)$/is', trim($e), $m)) throw new \ParseError("Malformed @foreach: ($e). Expected (\$items as \$item)");
+        return [$m[1], $m[2]];
+    }
+    public static function classes(array $classes): string
+    {
+        $out = [];
+        foreach ($classes as $k => $v) { if (is_int($k)) $out[] = $v; elseif ($v) $out[] = $k; }
+        return e(implode(' ', $out));
+    }
+    public static function styles(array $styles): string
+    {
+        $out = [];
+        foreach ($styles as $k => $v) { if (is_int($k)) $out[] = rtrim($v, ';') . ';'; elseif ($v) $out[] = rtrim($k, ';') . ';'; }
+        return e(implode(' ', $out));
+    }
+
+    /** Compile + evaluate a Blade string with data (Laravel 9+: Blade::render()). */
+    public static function render(string $template, array $data = []): string
+    {
+        $compiled = static::compile($template);
+        return static::evaluate($compiled, $data);
+    }
+    public static function evaluate(string $__compiled, array $__data): string
+    {
+        if (!isset($__data['errors'])) $__data['errors'] = View::$shared['errors'] ?? new MessageBag();
+        $__data = array_merge(View::$shared, $__data);
+        extract($__data, EXTR_SKIP);
+        $__loopStack = [];
+        $__level = ob_get_level();
+        ob_start();
+        try {
+            eval('?>' . $__compiled);
+        } catch (\Throwable $__e) {
+            while (ob_get_level() > $__level) ob_end_clean();
+            if ($__e instanceof LabHalt) throw $__e;
+            throw new \ErrorException('Blade view error: ' . $__e->getMessage(), 0, 1, $__e->getFile(), $__e->getLine(), $__e);
+        }
+        return ob_get_clean();
+    }
+}
+
+class View
+{
+    public static array $views = [];
+    public static array $shared = [];
+    public static array $composers = [];
+
+    public function __construct(public string $name, public array $data = []) {}
+    /** Register a template under a name (real Laravel: resources/views/name.blade.php). */
+    public static function add(string $name, string $template): void { static::$views[$name] = $template; }
+    public static function share($key, $value = null): void { static::$shared = array_merge(static::$shared, is_array($key) ? $key : [$key => $value]); }
+    public static function composer(string $name, callable $cb): void { static::$composers[$name][] = $cb; }
+    public static function exists(string $name): bool { return isset(static::$views[$name]); }
+    public static function make(string $name, array $data = [], bool $inherit = false): static
+    {
+        if ($inherit) unset($data['__data'], $data['__compiled'], $data['__loopStack'], $data['__level'], $data['__currentLoopData'], $data['loop']);
+        return new static($name, $data);
+    }
+    public function with($key, $value = null): static { $this->data = array_merge($this->data, is_array($key) ? $key : [$key => $value]); return $this; }
+    public function render(): string
+    {
+        if (!isset(static::$views[$this->name])) throw new \InvalidArgumentException("View [{$this->name}] not found. Register it first: View::add('{$this->name}', '...blade template...')");
+        foreach (static::$composers[$this->name] ?? [] as $cb) $cb($this);
+        return Blade::render(static::$views[$this->name], $this->data);
+    }
+    public function getData(): array { return $this->data; }
+    public function __toString(): string { return $this->render(); }
+}
+function view(?string $name = null, array $data = []) { return $name === null ? new class { public function make($n, $d = []) { return View::make($n, $d); } public function exists($n) { return View::exists($n); } public function share($k, $v = null) { View::share($k, $v); } } : View::make($name, $data); }
+
+/* ------------------------------------------------------- Events (simple) */
+
+class Event
+{
+    public static array $listeners = [];
+    public static array $fired = [];
+    public static bool $fake = false;
+    public static function listen($event, $listener = null): void
+    {
+        if ($event instanceof \Closure) {
+            $type = (new \ReflectionFunction($event))->getParameters()[0]?->getType()?->getName();
+            static::$listeners[$type][] = $event; return;
+        }
+        foreach ((array) $event as $e) static::$listeners[$e][] = $listener;
+    }
+    public static function dispatch($event, array $payload = []): array
+    {
+        $name = is_object($event) ? get_class($event) : $event;
+        static::$fired[] = $name;
+        lab_trace('Event fired: ' . class_basename($name), 'event');
+        if (static::$fake) return [];
+        $results = [];
+        foreach (static::$listeners[$name] ?? [] as $l) {
+            if (is_string($l)) { $obj = app($l); lab_trace('  ↳ listener ' . class_basename($l) . '::handle()', 'event'); $results[] = $obj->handle($event, ...$payload); }
+            elseif (is_array($l)) $results[] = (is_string($l[0]) ? app($l[0]) : $l[0])->{$l[1]}($event, ...$payload);
+            else $results[] = $l($event, ...$payload);
+        }
+        return $results;
+    }
+    public static function fake(): void { static::$fake = true; }
+    public static function assertDispatched(string $e): bool { return in_array($e, static::$fired, true); }
+    public static function hasListeners(string $e): bool { return !empty(static::$listeners[$e]); }
+}
+function event($event, array $payload = []) { return Event::dispatch($event, $payload); }
+
+/* ---------------------------------------------- Config & cache (simple) */
+
+class Config
+{
+    public static array $items = ['app' => ['name' => 'Laravel Lab', 'env' => 'local', 'debug' => true]];
+    public static function get(string $key, $default = null) { return data_get(static::$items, $key, $default); }
+    public static function set($key, $value = null): void
+    {
+        foreach (is_array($key) ? $key : [$key => $value] as $k => $v) {
+            $ref = &static::$items;
+            foreach (explode('.', $k) as $seg) { if (!isset($ref[$seg]) || !is_array($ref[$seg])) $ref[$seg] = []; $ref = &$ref[$seg]; }
+            $ref = $v;
+            unset($ref);
+        }
+    }
+}
+function config($key = null, $default = null)
+{
+    if (is_array($key)) { Config::set($key); return null; }
+    return $key === null ? Config::$items : Config::get($key, $default);
+}
+
+class CacheStore
+{
+    public array $data = [];
+    public string $prefix = '';
+    public function get(string $k, $default = null) { return $this->data[$this->prefix . $k] ?? value($default); }
+    public function put(string $k, $v, $ttl = null): bool { $this->data[$this->prefix . $k] = $v; return true; }
+    public function has(string $k): bool { return array_key_exists($this->prefix . $k, $this->data); }
+    public function forget(string $k): bool { unset($this->data[$this->prefix . $k]); return true; }
+    public function flush(): bool { $this->data = []; return true; }
+    public function remember(string $k, $ttl, \Closure $cb)
+    {
+        if ($this->has($k)) { lab_trace("Cache hit: {$this->prefix}$k", 'ok'); return $this->get($k); }
+        lab_trace("Cache miss: {$this->prefix}$k → running the closure and storing the result", 'info');
+        $v = $cb(); $this->put($k, $v); return $v;
+    }
+    public function rememberForever(string $k, \Closure $cb) { return $this->remember($k, null, $cb); }
+}
+Container::getInstance()->singleton(CacheStore::class);
+class Cache { public static function __callStatic($m, $a) { return app(CacheStore::class)->{$m}(...$a); } }
+function cache($key = null, $default = null)
+{
+    if ($key === null) return app(CacheStore::class);
+    if (is_array($key)) { foreach ($key as $k => $v) Cache::put($k, $v); return null; }
+    return Cache::get($key, $default);
+}
+
+/* ------------------------------------------------ Database panel at the end */
+
+lab_on_finish(function () {
+    if (DB::$databases) lab_panel('tables', DB::dumpTables());
+});
+
+/* -------- Real Laravel class names, so `use Illuminate\...;` lines work as in a real app -------- */
+foreach ([
+    'Illuminate\Support\Facades\Route' => 'Route', 'Illuminate\Support\Facades\DB' => 'DB',
+    'Illuminate\Support\Facades\Schema' => 'Schema', 'Illuminate\Support\Facades\Gate' => 'Gate',
+    'Illuminate\Support\Facades\Auth' => 'Auth', 'Illuminate\Support\Facades\Blade' => 'Blade',
+    'Illuminate\Support\Facades\View' => 'View', 'Illuminate\Support\Facades\Validator' => 'Validator',
+    'Illuminate\Support\Facades\Cache' => 'Cache', 'Illuminate\Support\Facades\Event' => 'Event',
+    'Illuminate\Support\Facades\Config' => 'Config', 'Illuminate\Support\Str' => 'Str',
+    'Illuminate\Support\Collection' => 'Collection', 'Illuminate\Database\Eloquent\Collection' => 'Collection',
+    'Illuminate\Database\Eloquent\Model' => 'Model', 'Illuminate\Database\Eloquent\Builder' => 'Builder',
+    'Illuminate\Database\Eloquent\Scope' => 'Scope', 'Illuminate\Database\Schema\Blueprint' => 'Blueprint',
+    'Illuminate\Database\Eloquent\ModelNotFoundException' => 'ModelNotFoundException',
+    'Illuminate\Database\QueryException' => 'QueryException',
+    'Illuminate\Database\Eloquent\Relations\HasMany' => 'HasMany', 'Illuminate\Database\Eloquent\Relations\BelongsTo' => 'BelongsTo',
+    'Illuminate\Database\Eloquent\Relations\BelongsToMany' => 'BelongsToMany', 'Illuminate\Database\Eloquent\Relations\HasOne' => 'HasOne',
+    'Illuminate\Foundation\Auth\User' => 'Authenticatable', 'Illuminate\Foundation\Auth\Access\Authorizable' => 'Authorizable',
+    'Illuminate\Http\Request' => 'Request', 'Illuminate\Http\Response' => 'HttpResponse', 'Illuminate\Http\JsonResponse' => 'JsonResponse',
+    'Illuminate\Http\RedirectResponse' => 'RedirectResponse', 'Illuminate\Auth\Access\Response' => 'Response',
+    'Illuminate\Auth\Access\AuthorizationException' => 'AuthorizationException', 'Illuminate\Auth\AuthenticationException' => 'AuthenticationException',
+    'Illuminate\Validation\ValidationException' => 'ValidationException', 'Illuminate\Support\MessageBag' => 'MessageBag',
+    'Illuminate\Pipeline\Pipeline' => 'Pipeline', 'Illuminate\Container\Container' => 'Container',
+    'Symfony\Component\HttpKernel\Exception\HttpException' => 'HttpException',
+    'Symfony\Component\HttpFoundation\Response' => 'HttpResponse',
+] as $__alias => $__class) { class_alias($__class, $__alias); }
+unset($__alias, $__class);

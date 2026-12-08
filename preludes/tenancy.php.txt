@@ -1,0 +1,991 @@
+<?php
+/* =====================================================================
+   Tenancy Lite: a small, readable re-implementation of the PUBLIC API of
+   stancl/tenancy v3 on top of Laravel Lite. Class names, helpers, events,
+   jobs, bootstrappers and middleware match the real package, so
+   `use Stancl\Tenancy\...;` lines work exactly as in a real app.
+
+   Lab-only differences (documented in the lessons):
+   - Tenant migrations are registered with TenantMigrations::add(name, fn)
+     instead of living as files in database/migrations/tenant.
+   - The identification middleware ends tenancy after each request, because
+     one lab script sends many requests in the same PHP process.
+   - Everything is synchronous (no queues).
+   ===================================================================== */
+
+/* ---------------------------------------------------------------- config */
+
+Config::set('tenancy', [
+    'tenant_model' => null,          // null = auto: your `Tenant` class if it extends the package model
+    'id_generator' => 'UUIDGenerator',
+    'domain_model' => 'Domain',
+    'central_domains' => ['127.0.0.1', 'localhost'],
+    'bootstrappers' => [
+        'DatabaseTenancyBootstrapper',
+        'CacheTenancyBootstrapper',
+        'FilesystemTenancyBootstrapper',
+    ],
+    'database' => [
+        'central_connection' => 'mysql',
+        'template_tenant_connection' => null,
+        'prefix' => 'tenant',
+        'suffix' => '',
+    ],
+    'cache' => ['tag_base' => 'tenant'],
+    'filesystem' => ['suffix_base' => 'tenant'],
+    'migration_parameters' => ['--force' => true, '--path' => ['database/migrations/tenant'], '--realpath' => true],
+    'seeder_parameters' => ['--class' => 'DatabaseSeeder'],
+]);
+
+/** The tenant model class: config('tenancy.tenant_model'), else your Tenant class, else the package model. */
+function lab_tenant_model(): string
+{
+    $configured = config('tenancy.tenant_model');
+    if ($configured) return $configured;
+    if (class_exists('Tenant') && is_subclass_of('Tenant', 'StanclTenant')) return 'Tenant';
+    return 'StanclTenant';
+}
+
+/** Same class, ignoring aliases (e.g. 'Stancl\...\TenantScope' vs 'TenantScope'). */
+function lab_same_class($a, string $b): bool
+{
+    return is_string($a) && (class_exists($a) || interface_exists($a)) && strcasecmp((new \ReflectionClass($a))->getName(), $b) === 0;
+}
+
+/* ------------------------------------------------------------ exceptions */
+
+abstract class TenantCouldNotBeIdentifiedException extends \Exception
+{
+    public function getStatusCode(): int { return 404; }   // lab: rendered as 404 (real app: handle it via $onFail)
+}
+class TenantCouldNotBeIdentifiedOnDomainException extends TenantCouldNotBeIdentifiedException
+{
+    public function __construct(string $domain) { parent::__construct("Tenant could not be identified on domain $domain"); }
+}
+class TenantCouldNotBeIdentifiedByPathException extends TenantCouldNotBeIdentifiedException
+{
+    public function __construct($tenantId) { parent::__construct("Tenant could not be identified on path with tenant_id: $tenantId"); }
+}
+class TenantCouldNotBeIdentifiedById extends TenantCouldNotBeIdentifiedException
+{
+    public function __construct($tenantId) { parent::__construct("Tenant could not be identified with tenant_id: $tenantId"); }
+}
+class NotASubdomainException extends \Exception
+{
+    public function __construct(string $hostname) { parent::__construct("Hostname $hostname does not include a subdomain."); }
+    public function getStatusCode(): int { return 404; }
+}
+class TenantDatabaseAlreadyExistsException extends \Exception
+{
+    public function __construct(string $database) { parent::__construct("Database $database already exists."); }
+}
+class TenantDatabaseDoesNotExistException extends \Exception
+{
+    public function __construct(string $database) { parent::__construct("Database $database does not exist."); }
+}
+class DomainOccupiedByOtherTenantException extends \Exception
+{
+    public function __construct(string $domain) { parent::__construct("The $domain domain is occupied by another tenant."); }
+}
+
+/* --------------------------------------------------------------- events */
+
+abstract class TenantEvent { public function __construct(public $tenant) {} }
+abstract class TenancyEvent { public function __construct(public $tenancy) {} }
+abstract class DomainEvent { public function __construct(public $domain) {} }
+
+class TenantCreated extends TenantEvent {}
+class TenantDeleted extends TenantEvent {}
+class DatabaseCreated extends TenantEvent {}
+class DatabaseMigrated extends TenantEvent {}
+class DatabaseSeeded extends TenantEvent {}
+class DatabaseDeleted extends TenantEvent {}
+class TenancyInitialized extends TenancyEvent {}
+class TenancyEnded extends TenancyEvent {}
+class DomainCreated extends DomainEvent {}
+
+/** Dispatch a tenancy event. Listeners registered under the real namespaced name are folded in first. */
+function tenancy_event(object $event): array
+{
+    $real = get_class($event);
+    foreach (array_keys(Event::$listeners) as $key) {
+        if ($key !== $real && is_string($key) && lab_same_class($key, $real)) {
+            Event::$listeners[$real] = array_merge(Event::$listeners[$real] ?? [], Event::$listeners[$key]);
+            unset(Event::$listeners[$key]);
+        }
+    }
+    return Event::dispatch($event);
+}
+
+/* ------------------------------------------------------------ contracts */
+
+interface TenantContract
+{
+    public function getTenantKeyName(): string;
+    public function getTenantKey();
+    public function getInternal(string $key);
+    public function setInternal(string $key, $value);
+    public function run(callable $callback);
+}
+interface TenantWithDatabase extends TenantContract
+{
+    public function database(): DatabaseConfig;
+}
+interface TenancyBootstrapper
+{
+    public function bootstrap($tenant);
+    public function revert();
+}
+
+/* ----------------------------------------------------- model concerns */
+
+/** The model always uses the central connection, even while tenancy is initialized. */
+trait CentralConnection
+{
+    public function getConnectionName(): ?string { return config('tenancy.database.central_connection', 'mysql'); }
+}
+
+/** Tenant ids are generated (UUID) when you don't pass one. */
+trait GeneratesIds
+{
+    public static function bootGeneratesIds(): void
+    {
+        static::creating(function ($model) {
+            if (!$model->getKey() && $model->shouldGenerateId()) {
+                $model->setAttribute($model->getKeyName(), Str::uuid());
+            }
+        });
+    }
+    public function shouldGenerateId(): bool { return true; }
+}
+
+/** Attributes that are not real columns are stored in the `data` JSON column ("virtual columns"). */
+trait HasDataColumn
+{
+    public static function getCustomColumns(): array { return ['id']; }
+    public static function getDataColumn(): string { return 'data'; }
+
+    public static function bootHasDataColumn(): void
+    {
+        static::saving(fn ($model) => $model->encodeVirtualColumns());
+        static::created(fn ($model) => $model->decodeVirtualColumns(true));
+        static::saved(fn ($model) => $model->decodeVirtualColumns(true));
+    }
+
+    public function encodeVirtualColumns(): void
+    {
+        $col = static::getDataColumn();
+        $keep = array_merge(static::getCustomColumns(), ['created_at', 'updated_at']);
+        $data = is_string($this->attributes[$col] ?? null) ? (json_decode($this->attributes[$col], true) ?: []) : [];
+        $out = [];
+        foreach ($this->attributes as $k => $v) {
+            if ($k === $col) continue;
+            if (in_array($k, $keep, true)) $out[$k] = $v; else $data[$k] = $v;
+        }
+        $out[$col] = $data ? json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE) : null;
+        $this->attributes = $out;
+    }
+
+    public function decodeVirtualColumns(bool $sync = false): void
+    {
+        $col = static::getDataColumn();
+        if (!array_key_exists($col, $this->attributes)) return;
+        $data = is_string($this->attributes[$col]) ? (json_decode($this->attributes[$col], true) ?: []) : (array) ($this->attributes[$col] ?? []);
+        unset($this->attributes[$col]);
+        foreach ($data as $k => $v) $this->attributes[$k] = $v;
+        if ($sync) $this->syncOriginal();
+    }
+}
+
+/** Package-internal values live in data with a "tenancy_" prefix (e.g. tenancy_db_name). */
+trait HasInternalKeys
+{
+    public function internalPrefix(): string { return 'tenancy_'; }
+    public function getInternal(string $key) { return $this->getAttribute($this->internalPrefix() . $key); }
+    public function setInternal(string $key, $value) { $this->setAttribute($this->internalPrefix() . $key, $value); return $this; }
+}
+
+/** $tenant->run(fn () => ...): initialize this tenant, run the callback, go back to where you were. */
+trait TenantRun
+{
+    public function run(callable $callback)
+    {
+        $originalTenant = tenancy()->initialized ? tenancy()->tenant : null;
+        tenancy()->initialize($this);
+        try {
+            $result = $callback($this);
+        } finally {
+            if ($originalTenant) tenancy()->initialize($originalTenant);
+            else tenancy()->end();
+        }
+        return $result;
+    }
+}
+
+/** What `$dispatchesEvents` does in the real Tenant model. */
+trait DispatchesTenantEvents
+{
+    public static function bootDispatchesTenantEvents(): void
+    {
+        static::created(function ($model) {
+            $model->decodeVirtualColumns(true);
+            lab_trace('Tenant \'' . $model->getTenantKey() . '\' saved in the central `tenants` table', 'ok');
+            tenancy_event(new TenantCreated($model));
+        });
+        static::deleted(function ($model) {
+            $n = DB::connection(config('tenancy.database.central_connection', 'mysql'))->table('domains')->where('tenant_id', $model->getTenantKey())->delete();
+            if ($n) lab_trace("domains of '{$model->getTenantKey()}' removed ($n row" . ($n > 1 ? 's' : '') . ', ON DELETE CASCADE)', 'info');
+            tenancy_event(new TenantDeleted($model));
+        });
+    }
+}
+
+/** Use in your Tenant model (with `implements TenantWithDatabase`): every tenant gets its own database. */
+trait HasDatabase
+{
+    public function database(): DatabaseConfig { return new DatabaseConfig($this); }
+}
+
+/** Use in your Tenant model: $tenant->domains(), $tenant->createDomain(). */
+trait HasDomains
+{
+    public function domains(): HasMany { return $this->hasMany(config('tenancy.domain_model', 'Domain'), 'tenant_id'); }
+    public function createDomain($data): Model
+    {
+        if (!is_array($data)) $data = ['domain' => $data];
+        return $this->domains()->create($data);
+    }
+}
+
+/** Single-database tenancy: rows carry a tenant_id, queries are scoped to the current tenant. */
+class TenantScope implements Scope
+{
+    public static string $column = 'tenant_id';
+
+    public function apply(Builder $builder, Model $model)
+    {
+        if (!tenancy()->initialized) return;
+        // withoutGlobalScope(TenantScope::class) may use the namespaced alias: honour it too
+        $removed = (fn () => $this->removedScopes)->call($builder);
+        foreach ($removed as $r) if (lab_same_class($r, self::class)) return;
+        $builder->where($model->getTable() . '.' . static::$column, tenant()->getTenantKey());
+    }
+}
+
+trait BelongsToTenant
+{
+    public function tenant(): BelongsTo { return $this->belongsTo(lab_tenant_model(), TenantScope::$column); }
+
+    public static function bootBelongsToTenant(): void
+    {
+        static::addGlobalScope(new TenantScope());
+        static::creating(function ($model) {
+            $col = TenantScope::$column;
+            if (!$model->getAttribute($col) && !$model->relationLoaded('tenant') && tenancy()->initialized) {
+                $model->setAttribute($col, tenant()->getTenantKey());
+                lab_trace('BelongsToTenant: creating ' . class_basename($model) . " → filled $col = '" . tenant()->getTenantKey() . "'", 'step');
+            }
+        });
+    }
+
+    /** Model::withoutTenancy() (a macro in the real package). */
+    public function scopeWithoutTenancy($query) { return $query->withoutGlobalScope(TenantScope::class); }
+}
+
+/* ---------------------------------------------------------------- models */
+
+class TenantCollection extends Collection
+{
+    public function runForEach(callable $callable): static
+    {
+        tenancy()->runForMultiple($this->items, $callable);
+        return $this;
+    }
+}
+
+class TenantBuilder extends Builder
+{
+    public function get(): Collection { return new TenantCollection(parent::get()->all()); }
+}
+
+/** The package's base model: Stancl\Tenancy\Database\Models\Tenant. Extend it as `BaseTenant`. */
+class StanclTenant extends Model implements TenantContract
+{
+    use CentralConnection, GeneratesIds, HasDataColumn, HasInternalKeys, TenantRun, DispatchesTenantEvents;
+
+    protected $table = 'tenants';
+    protected $primaryKey = 'id';
+    protected $keyType = 'string';
+    public $incrementing = false;
+    protected $guarded = [];
+
+    public function getTenantKeyName(): string { return 'id'; }
+    public function getTenantKey() { return $this->getAttribute($this->getTenantKeyName()); }
+    public function newQueryWithoutScopes(): Builder { return new TenantBuilder($this->newBaseQuery(), $this); }
+    public function newFromBuilder(array $row): static
+    {
+        $m = parent::newFromBuilder($row);
+        $m->decodeVirtualColumns(true);
+        return $m;
+    }
+    public function newCollection(array $models = []): TenantCollection { return new TenantCollection($models); }
+}
+
+/** Stancl\Tenancy\Database\Models\Domain: one row per hostname, pointing at a tenant. */
+class Domain extends Model
+{
+    use CentralConnection;
+
+    protected $table = 'domains';
+    protected $guarded = [];
+
+    public static function boot(): void
+    {
+        parent::boot();
+        static::saving(function ($domain) {
+            $domain->domain = strtolower((string) $domain->domain);
+            $taken = $domain->newQueryWithoutScopes()->where('domain', $domain->domain)->first();
+            if ($taken && $taken->tenant_id != $domain->tenant_id) throw new DomainOccupiedByOtherTenantException($domain->domain);
+        });
+        static::created(function ($domain) {
+            lab_trace("Domain '{$domain->domain}' → tenant '{$domain->tenant_id}' (central `domains` table)", 'ok');
+            tenancy_event(new DomainCreated($domain));
+        });
+    }
+    public function tenant(): BelongsTo { return $this->belongsTo(lab_tenant_model(), 'tenant_id'); }
+}
+
+/* ------------------------------------------------------------- database */
+
+class DatabaseConfig
+{
+    public static $databaseNameGenerator = null;
+
+    public function __construct(public $tenant) {}
+
+    public static function generateDatabaseNamesUsing(callable $cb): void { static::$databaseNameGenerator = $cb; }
+
+    public function getName(): string
+    {
+        return $this->tenant->getInternal('db_name') ?? $this->generateName();
+    }
+    protected function generateName(): string
+    {
+        if (static::$databaseNameGenerator) return (static::$databaseNameGenerator)($this->tenant);
+        return config('tenancy.database.prefix', 'tenant') . $this->tenant->getTenantKey() . config('tenancy.database.suffix', '');
+    }
+    /** Remember the database name on the tenant (stored as tenancy_db_name in `data`). */
+    public function makeCredentials(): void
+    {
+        $this->tenant->setInternal('db_name', $this->getName());
+        $this->tenant->save();
+    }
+    public function connection(): array { return ['driver' => 'mysql', 'database' => $this->getName()]; }
+}
+
+/* ------------------------------------------------- tenant migrations (lab) */
+
+/**
+ * Real app: files in database/migrations/tenant, run by `php artisan tenants:migrate`
+ * (and by the MigrateDatabase job when a tenant is created).
+ * Lab: register them here, in order. Each one runs on the *tenant* connection.
+ */
+class TenantMigrations
+{
+    public static array $migrations = [];
+
+    public static function add(string $name, \Closure $up): void { static::$migrations[$name] = $up; }
+    public static function all(): array { return array_keys(static::$migrations); }
+
+    /** Run the pending migrations on the current default connection. Returns the names that ran. */
+    public static function runPending(): array
+    {
+        if (!Schema::hasTable('migrations')) {
+            Schema::create('migrations', function ($table) {
+                $table->id();
+                $table->string('migration');
+                $table->integer('batch');
+            });
+        }
+        $done = DB::table('migrations')->pluck('migration')->all();
+        $batch = (int) DB::table('migrations')->max('batch') + 1;
+        $ran = [];
+        foreach (static::$migrations as $name => $up) {
+            if (in_array($name, $done, true)) continue;
+            $up();
+            DB::table('migrations')->insert(['migration' => $name, 'batch' => $batch]);
+            $ran[] = $name;
+        }
+        return $ran;
+    }
+}
+
+/* ------------------------------------------------------------------ jobs */
+
+class CreateDatabase
+{
+    public function __construct(public $tenant) {}
+    public function handle()
+    {
+        if (!$this->tenant instanceof TenantWithDatabase) {
+            lab_trace('CreateDatabase: skipped, ' . class_basename($this->tenant) . ' does not implement TenantWithDatabase (single-database tenancy)', 'info');
+            return false;
+        }
+        if ($this->tenant->getInternal('create_database') === false) {
+            lab_trace('CreateDatabase: skipped (tenancy_create_database = false)', 'info');
+            return false;
+        }
+        $this->tenant->database()->makeCredentials();
+        $name = $this->tenant->database()->getName();
+        if (DB::databaseExists($name)) throw new TenantDatabaseAlreadyExistsException($name);
+        DB::createDatabase($name);
+        lab_trace("CreateDatabase: CREATE DATABASE `$name`", 'ok');
+        tenancy_event(new DatabaseCreated($this->tenant));
+    }
+}
+
+class MigrateDatabase
+{
+    public function __construct(public $tenant) {}
+    public function handle()
+    {
+        if (!$this->tenant instanceof TenantWithDatabase) return false;
+        lab_trace("MigrateDatabase: php artisan tenants:migrate --tenants={$this->tenant->getTenantKey()}", 'step');
+        TenancyArtisan::call('tenants:migrate', ['--tenants' => [$this->tenant->getTenantKey()]], false);
+        tenancy_event(new DatabaseMigrated($this->tenant));
+    }
+}
+
+class SeedDatabase
+{
+    public function __construct(public $tenant) {}
+    public function handle()
+    {
+        if (!$this->tenant instanceof TenantWithDatabase) return false;
+        lab_trace("SeedDatabase: php artisan tenants:seed --tenants={$this->tenant->getTenantKey()}", 'step');
+        TenancyArtisan::call('tenants:seed', ['--tenants' => [$this->tenant->getTenantKey()]], false);
+        tenancy_event(new DatabaseSeeded($this->tenant));
+    }
+}
+
+class DeleteDatabase
+{
+    public function __construct(public $tenant) {}
+    public function handle()
+    {
+        if (!$this->tenant instanceof TenantWithDatabase) return false;
+        $name = $this->tenant->database()->getName();
+        if (tenancy()->initialized && tenancy()->tenant?->getTenantKey() === $this->tenant->getTenantKey()) tenancy()->end();
+        DB::dropDatabase($name);
+        lab_trace("DeleteDatabase: DROP DATABASE `$name`", 'deny');
+        tenancy_event(new DatabaseDeleted($this->tenant));
+    }
+}
+
+/** Stancl\JobPipeline\JobPipeline: turns an event into a chain of jobs. */
+class JobPipeline
+{
+    public $send;
+    public bool $shouldBeQueued = false;
+
+    public function __construct(public array $jobs) { $this->send = fn ($event) => $event; }
+    public static function make(array $jobs): static { return new static($jobs); }
+    public function send(callable $send): static { $this->send = $send; return $this; }
+    public function shouldBeQueued(bool $shouldBeQueued = true, $queue = null): static { $this->shouldBeQueued = $shouldBeQueued; return $this; }
+    public function toListener(): \Closure { return fn ($event) => $this->handle($event); }
+
+    public function handle($event)
+    {
+        $passable = ($this->send)($event);
+        lab_trace('  ↳ JobPipeline: ' . implode(' → ', array_map('class_basename', $this->jobs)) . ($this->shouldBeQueued ? ' (lab: run now, not queued)' : ''), 'event');
+        foreach ($this->jobs as $job) {
+            $instance = new $job(...(is_array($passable) ? $passable : [$passable]));
+            if (app()->call([$instance, 'handle']) === false) break;
+        }
+    }
+}
+
+/* --------------------------------------------------------- bootstrappers */
+
+class DatabaseTenancyBootstrapper implements TenancyBootstrapper
+{
+    public function bootstrap($tenant)
+    {
+        if (!$tenant instanceof TenantWithDatabase) {
+            lab_trace('DatabaseTenancyBootstrapper: skipped, ' . class_basename($tenant) . ' has no own database', 'info');
+            return;
+        }
+        $name = $tenant->database()->getName();
+        if (!DB::databaseExists($name)) throw new TenantDatabaseDoesNotExistException($name);
+        DB::$config['tenant'] = ['database' => $name];
+        DB::setDefaultConnection('tenant');
+        lab_trace("DatabaseTenancyBootstrapper: connection 'tenant' → database `$name`; default connection mysql → tenant", 'ok');
+    }
+    public function revert()
+    {
+        $central = config('tenancy.database.central_connection', 'mysql');
+        if (!isset(DB::$config['tenant']) && DB::$default === $central) return;
+        DB::setDefaultConnection($central);
+        unset(DB::$config['tenant']);
+        lab_trace("DatabaseTenancyBootstrapper: default connection tenant → $central, 'tenant' connection purged", 'step');
+    }
+}
+
+class CacheTenancyBootstrapper implements TenancyBootstrapper
+{
+    protected ?string $originalPrefix = null;
+    public function bootstrap($tenant)
+    {
+        $store = app(CacheStore::class);
+        $this->originalPrefix = $store->prefix;
+        $tag = config('tenancy.cache.tag_base', 'tenant') . $tenant->getTenantKey();
+        $store->prefix = $tag . ':';
+        lab_trace("CacheTenancyBootstrapper: every cache call is now tagged '$tag' (keys stored as '$tag:...')", 'ok');
+    }
+    public function revert()
+    {
+        app(CacheStore::class)->prefix = $this->originalPrefix ?? '';
+        $this->originalPrefix = null;
+        lab_trace('CacheTenancyBootstrapper: cache back to the central (untagged) store', 'step');
+    }
+}
+
+class FilesystemTenancyBootstrapper implements TenancyBootstrapper
+{
+    public static ?string $suffix = null;
+    public function bootstrap($tenant)
+    {
+        static::$suffix = config('tenancy.filesystem.suffix_base', 'tenant') . $tenant->getTenantKey();
+        lab_trace('FilesystemTenancyBootstrapper: storage_path() → ' . storage_path(), 'ok');
+    }
+    public function revert() { static::$suffix = null; }
+}
+
+if (!function_exists('storage_path')) {
+    function storage_path(string $path = ''): string
+    {
+        $base = '/var/www/html/storage' . (FilesystemTenancyBootstrapper::$suffix ? '/' . FilesystemTenancyBootstrapper::$suffix : '');
+        return $base . ($path !== '' ? '/' . ltrim($path, '/') : '');
+    }
+}
+
+/* ------------------------------------------------------------ listeners */
+
+class BootstrapTenancy
+{
+    public function handle(TenancyInitialized $event)
+    {
+        foreach ($event->tenancy->getBootstrappers() as $bootstrapper) {
+            $bootstrapper->bootstrap($event->tenancy->tenant);
+        }
+    }
+}
+
+class RevertToCentralContext
+{
+    public function handle(TenancyEnded $event)
+    {
+        foreach (array_reverse($event->tenancy->getBootstrappers()) as $bootstrapper) {
+            $bootstrapper->revert();
+        }
+    }
+}
+
+/* ---------------------------------------------------------------- Tenancy */
+
+class Tenancy
+{
+    public $tenant = null;
+    public bool $initialized = false;
+    protected array $bootstrapperInstances = [];
+
+    public function initialize($tenant): void
+    {
+        if (!is_object($tenant)) {
+            $tenantId = $tenant;
+            $tenant = $this->find($tenantId);
+            if (!$tenant) throw new TenantCouldNotBeIdentifiedById($tenantId);
+        }
+        if ($this->initialized && $this->tenant && $this->tenant->getTenantKey() === $tenant->getTenantKey()) return;
+        if ($this->initialized) $this->end();
+
+        lab_trace("tenancy()->initialize('{$tenant->getTenantKey()}')", 'step');
+        $this->tenant = $tenant;
+        $this->initialized = true;
+        tenancy_event(new TenancyInitialized($this));
+    }
+
+    public function end(): void
+    {
+        if (!$this->initialized) return;
+        lab_trace("tenancy()->end() (leaving tenant '{$this->tenant?->getTenantKey()}')", 'step');
+        $this->initialized = false;
+        tenancy_event(new TenancyEnded($this));
+        $this->tenant = null;
+    }
+
+    /** @return TenancyBootstrapper[] */
+    public function getBootstrappers(): array
+    {
+        $out = [];
+        foreach (config('tenancy.bootstrappers', []) as $class) {
+            $key = strtolower((new \ReflectionClass($class))->getName());
+            $out[] = $this->bootstrapperInstances[$key] ??= app($class);
+        }
+        return $out;
+    }
+
+    public function query(): Builder { return lab_tenant_model()::query(); }
+    public function model(): Model { $c = lab_tenant_model(); return new $c(); }
+    public function find($id) { return $this->query()->find($id); }
+
+    /** Run a callback in the central context, then go back to the current tenant. */
+    public function central(callable $callback)
+    {
+        $previous = $this->initialized ? $this->tenant : null;
+        $this->end();
+        try {
+            return $callback($previous);
+        } finally {
+            if ($previous) $this->initialize($previous);
+        }
+    }
+
+    /** Run a callback for several tenants (null = all tenants), each inside its own tenant context. */
+    public function runForMultiple($tenants, callable $callback): void
+    {
+        $original = $this->initialized ? $this->tenant : null;
+        if ($tenants === null) $tenants = $this->query()->get()->all();
+        if ($tenants instanceof Collection) $tenants = $tenants->all();
+        foreach ((array) $tenants as $tenant) {
+            if (!is_object($tenant)) {
+                $id = $tenant;
+                $tenant = $this->find($id) ?? throw new TenantCouldNotBeIdentifiedById($id);
+            }
+            $this->initialize($tenant);
+            $callback($tenant);
+        }
+        if ($original) $this->initialize($original); else $this->end();
+    }
+}
+Container::getInstance()->singleton('Tenancy');
+
+function tenancy(): Tenancy { return app('Tenancy'); }
+
+/** The current tenant (null in the central context), or one of its attributes: tenant('id'). */
+function tenant($key = null)
+{
+    if (!tenancy()->initialized) return null;
+    return $key === null ? tenancy()->tenant : tenancy()->tenant->getAttribute($key);
+}
+
+/* -------------------------------------------------------------- middleware */
+
+abstract class IdentificationMiddleware
+{
+    /** Resolve the tenant, initialize tenancy, run the request, (lab) end tenancy again. */
+    protected function initializeTenancy(Request $request, \Closure $next, \Closure $resolve, ?callable $onFail)
+    {
+        try {
+            $tenant = $resolve();
+        } catch (\Exception $e) {
+            if (!$e instanceof TenantCouldNotBeIdentifiedException && !$e instanceof NotASubdomainException) throw $e;
+            lab_trace(class_basename($this) . ': ' . $e->getMessage(), 'deny');
+            if ($onFail) return $onFail($e, $request, $next);
+            throw $e;
+        }
+        $previous = tenancy()->initialized ? tenancy()->tenant : null;
+        tenancy()->initialize($tenant);
+        try {
+            return $next($request);
+        } finally {
+            // Lab only: a real request ends with the PHP process. Here many requests share one
+            // process, so we leave the tenant again before the next lab_visit().
+            if ($previous) tenancy()->initialize($previous);
+            else {
+                lab_trace('(lab) response sent → tenancy()->end(), so the next request starts central', 'info');
+                tenancy()->end();
+            }
+        }
+    }
+
+    protected function resolveDomain(string $domain)
+    {
+        $row = DB::connection(config('tenancy.database.central_connection', 'mysql'))->table('domains')->where('domain', $domain)->first();
+        if (!$row) throw new TenantCouldNotBeIdentifiedOnDomainException($domain);
+        $tenant = tenancy()->find($row->tenant_id);
+        if (!$tenant) throw new TenantCouldNotBeIdentifiedOnDomainException($domain);
+        lab_trace(class_basename($this) . ": domains.domain = '$domain' → tenant_id '{$row->tenant_id}'", 'ok');
+        return $tenant;
+    }
+
+    protected function centralDomainOf(string $host): ?string
+    {
+        foreach (config('tenancy.central_domains', []) as $central) {
+            if (str_ends_with($host, '.' . $central)) return $central;
+        }
+        return null;
+    }
+}
+
+class InitializeTenancyByDomain extends IdentificationMiddleware
+{
+    public static $onFail = null;
+    public function handle(Request $request, \Closure $next)
+    {
+        $host = $request->getHost();
+        lab_trace("InitializeTenancyByDomain: looking up host '$host' in the central domains table", 'step');
+        return $this->initializeTenancy($request, $next, fn () => $this->resolveDomain($host), static::$onFail);
+    }
+}
+
+class InitializeTenancyBySubdomain extends IdentificationMiddleware
+{
+    public static $onFail = null;
+    public function handle(Request $request, \Closure $next)
+    {
+        $host = $request->getHost();
+        return $this->initializeTenancy($request, $next, function () use ($host) {
+            $central = $this->centralDomainOf($host);
+            if ($central === null) throw new NotASubdomainException($host);
+            $subdomain = substr($host, 0, -strlen('.' . $central));
+            lab_trace("InitializeTenancyBySubdomain: '$host' = subdomain '$subdomain' of central domain '$central'", 'step');
+            return $this->resolveDomain($subdomain);
+        }, static::$onFail);
+    }
+}
+
+class InitializeTenancyByDomainOrSubdomain extends IdentificationMiddleware
+{
+    public static $onFail = null;
+    public function handle(Request $request, \Closure $next)
+    {
+        $host = $request->getHost();
+        return $this->initializeTenancy($request, $next, function () use ($host) {
+            $central = $this->centralDomainOf($host);
+            return $this->resolveDomain($central === null ? $host : substr($host, 0, -strlen('.' . $central)));
+        }, static::$onFail);
+    }
+}
+
+class InitializeTenancyByPath extends IdentificationMiddleware
+{
+    public static $onFail = null;
+    public static string $tenantParameterName = 'tenant';
+    public function handle(Request $request, \Closure $next)
+    {
+        $param = static::$tenantParameterName;
+        $id = $request->routeParams[$param] ?? null;
+        if ($id === null) throw new \RuntimeException("The route's first argument is not the tenant id (configured parameter name: $param).");
+        return $this->initializeTenancy($request, $next, function () use ($request, $id, $param) {
+            $tenant = tenancy()->find($id);
+            if (!$tenant) throw new TenantCouldNotBeIdentifiedByPathException($id);
+            lab_trace("InitializeTenancyByPath: {" . $param . "} = '$id' → tenant found; parameter removed from the route", 'ok');
+            unset($request->routeParams[$param]);
+            if ($request->route) unset($request->route->parameters[$param]);
+            return $tenant;
+        }, static::$onFail);
+    }
+}
+
+class PreventAccessFromCentralDomains
+{
+    public static $abortRequest = null;
+    public function handle(Request $request, \Closure $next)
+    {
+        if (in_array($request->getHost(), config('tenancy.central_domains', []), true)) {
+            lab_trace("PreventAccessFromCentralDomains: '{$request->getHost()}' is a central domain, tenant routes are off limits", 'deny');
+            $abortRequest = static::$abortRequest ?? function () { abort(404); };
+            return $abortRequest($request, $next);
+        }
+        return $next($request);
+    }
+}
+
+/** The real TenancyServiceProvider gives PreventAccessFromCentralDomains the highest middleware priority. */
+class TenancyRouter extends Router
+{
+    public static function takeOver(): void
+    {
+        $old = Router::instance();
+        if ($old instanceof self) return;
+        $new = new self();
+        foreach (get_object_vars($old) as $k => $v) $new->{$k} = $v;
+        static::$instance = $new;
+    }
+    public function resolveMiddleware(array $list): array
+    {
+        $out = parent::resolveMiddleware($list);
+        $rank = fn ($m) => is_string($m[0]) && is_a($m[0], 'PreventAccessFromCentralDomains', true) ? 0 : 1;
+        usort($out, fn ($a, $b) => $rank($a) <=> $rank($b));
+        return $out;
+    }
+}
+TenancyRouter::takeOver();
+if (!isset(Router::instance()->groups['web'])) Router::instance()->middlewareGroup('web', []);
+
+/* ------------------------------------------------------------- Artisan */
+
+if (!class_exists('Seeder')) {
+    abstract class Seeder
+    {
+        public function call($classes): void { foreach ((array) $classes as $c) app()->call([app($c), 'run']); }
+    }
+}
+
+class TenancyArtisan
+{
+    protected static string $output = '';
+
+    public static function call(string $command, array $parameters = [], bool $announce = true): int
+    {
+        $command = trim($command);
+        if ($announce) {
+            static::$output = '';
+            $args = '';
+            foreach ($parameters as $k => $v) $args .= ' ' . $k . (is_bool($v) ? '' : '=' . implode(',', (array) $v));
+            lab_trace("Artisan: php artisan $command$args", 'event');
+        }
+        $tenants = $parameters['--tenants'] ?? null;
+        switch ($command) {
+            case 'tenants:migrate':
+                tenancy()->runForMultiple($tenants, function ($tenant) {
+                    static::line("Tenant: {$tenant->getTenantKey()}");
+                    if (!$tenant instanceof TenantWithDatabase) { static::line('  (no own database, skipped)'); return; }
+                    $ran = TenantMigrations::runPending();
+                    if (!$ran) static::line('  Nothing to migrate.');
+                    foreach ($ran as $m) {
+                        static::line("  Migrated: $m");
+                        lab_trace("  migrated $m on `" . DB::connection()->getDatabaseName() . '`', 'ok');
+                    }
+                });
+                return 0;
+            case 'tenants:seed':
+                $class = $parameters['--class'] ?? config('tenancy.seeder_parameters.--class', 'DatabaseSeeder');
+                if (!class_exists($class)) throw new BindingResolutionException("Target class [$class] does not exist.");
+                tenancy()->runForMultiple($tenants, function ($tenant) use ($class) {
+                    static::line("Tenant: {$tenant->getTenantKey()}");
+                    app()->call([app($class), 'run']);
+                    static::line("  Seeded: $class");
+                });
+                return 0;
+            case 'tenants:list':
+                static::line('Listing all tenants.');
+                foreach (tenancy()->query()->get() as $tenant) {
+                    $domains = method_exists($tenant, 'domains') ? $tenant->domains()->get()->pluck('domain')->join(', ') : '';
+                    static::line("[Tenant] id: {$tenant->getTenantKey()}" . ($domains !== '' ? " @ $domains" : ''));
+                }
+                return 0;
+        }
+        throw new \InvalidArgumentException("Command \"$command\" is not defined in the lab (try tenants:migrate, tenants:seed, tenants:list).");
+    }
+    protected static function line(string $s): void { static::$output .= $s . "\n"; }
+    public static function output(): string { return static::$output; }
+}
+if (!class_exists('Artisan')) class_alias('TenancyArtisan', 'Artisan');
+
+/* ------------------------------------------------- TenancyServiceProvider */
+
+/** Mirrors app/Providers/TenancyServiceProvider.php published by `php artisan tenancy:install`. */
+class TenancyServiceProvider
+{
+    public function events(): array
+    {
+        return [
+            TenantCreated::class => [
+                JobPipeline::make([
+                    CreateDatabase::class,
+                    MigrateDatabase::class,
+                    // SeedDatabase::class,
+                ])->send(fn (TenantCreated $event) => $event->tenant)->shouldBeQueued(false),
+            ],
+            TenantDeleted::class => [
+                JobPipeline::make([DeleteDatabase::class])->send(fn (TenantDeleted $event) => $event->tenant)->shouldBeQueued(false),
+            ],
+            TenancyInitialized::class => [BootstrapTenancy::class],
+            TenancyEnded::class => [RevertToCentralContext::class],
+        ];
+    }
+    public function boot(): void
+    {
+        foreach ($this->events() as $event => $listeners) {
+            foreach ($listeners as $listener) {
+                Event::listen($event, $listener instanceof JobPipeline ? $listener->toListener() : $listener);
+            }
+        }
+    }
+}
+(new TenancyServiceProvider())->boot();
+
+/* ------------------------------------- central migrations (php artisan migrate) */
+
+Schema::connection('mysql')->create('tenants', function ($table) {
+    $table->string('id')->unique();   // the primary key (Laravel Lite enforces it through unique())
+    $table->timestamps();
+    $table->json('data')->nullable();
+});
+Schema::connection('mysql')->create('domains', function ($table) {
+    $table->increments('id');
+    $table->string('domain', 255)->unique();
+    $table->string('tenant_id');
+    $table->timestamps();
+});
+
+/* ------------- Real class names, so `use Stancl\Tenancy\...;` works as in a real app ------------- */
+foreach ([
+    'Stancl\Tenancy\Database\Models\Tenant' => 'StanclTenant',
+    'Stancl\Tenancy\Database\Models\Domain' => 'Domain',
+    'Stancl\Tenancy\Database\TenantCollection' => 'TenantCollection',
+    'Stancl\Tenancy\Contracts\Tenant' => 'TenantContract',
+    'Stancl\Tenancy\Contracts\TenantWithDatabase' => 'TenantWithDatabase',
+    'Stancl\Tenancy\Contracts\TenancyBootstrapper' => 'TenancyBootstrapper',
+    'Stancl\Tenancy\Contracts\TenantCouldNotBeIdentifiedException' => 'TenantCouldNotBeIdentifiedException',
+    'Stancl\Tenancy\Database\Concerns\HasDatabase' => 'HasDatabase',
+    'Stancl\Tenancy\Database\Concerns\HasDomains' => 'HasDomains',
+    'Stancl\Tenancy\Database\Concerns\BelongsToTenant' => 'BelongsToTenant',
+    'Stancl\Tenancy\Database\Concerns\CentralConnection' => 'CentralConnection',
+    'Stancl\Tenancy\Database\Concerns\GeneratesIds' => 'GeneratesIds',
+    'Stancl\Tenancy\Database\Concerns\HasDataColumn' => 'HasDataColumn',
+    'Stancl\Tenancy\Database\Concerns\HasInternalKeys' => 'HasInternalKeys',
+    'Stancl\Tenancy\Database\Concerns\TenantRun' => 'TenantRun',
+    'Stancl\Tenancy\Database\TenantScope' => 'TenantScope',
+    'Stancl\Tenancy\DatabaseConfig' => 'DatabaseConfig',
+    'Stancl\Tenancy\Tenancy' => 'Tenancy',
+    'Stancl\Tenancy\Middleware\InitializeTenancyByDomain' => 'InitializeTenancyByDomain',
+    'Stancl\Tenancy\Middleware\InitializeTenancyBySubdomain' => 'InitializeTenancyBySubdomain',
+    'Stancl\Tenancy\Middleware\InitializeTenancyByDomainOrSubdomain' => 'InitializeTenancyByDomainOrSubdomain',
+    'Stancl\Tenancy\Middleware\InitializeTenancyByPath' => 'InitializeTenancyByPath',
+    'Stancl\Tenancy\Middleware\PreventAccessFromCentralDomains' => 'PreventAccessFromCentralDomains',
+    'Stancl\Tenancy\Middleware\IdentificationMiddleware' => 'IdentificationMiddleware',
+    'Stancl\Tenancy\Bootstrappers\DatabaseTenancyBootstrapper' => 'DatabaseTenancyBootstrapper',
+    'Stancl\Tenancy\Bootstrappers\CacheTenancyBootstrapper' => 'CacheTenancyBootstrapper',
+    'Stancl\Tenancy\Bootstrappers\FilesystemTenancyBootstrapper' => 'FilesystemTenancyBootstrapper',
+    'Stancl\Tenancy\Events\TenantCreated' => 'TenantCreated',
+    'Stancl\Tenancy\Events\TenantDeleted' => 'TenantDeleted',
+    'Stancl\Tenancy\Events\DatabaseCreated' => 'DatabaseCreated',
+    'Stancl\Tenancy\Events\DatabaseMigrated' => 'DatabaseMigrated',
+    'Stancl\Tenancy\Events\DatabaseSeeded' => 'DatabaseSeeded',
+    'Stancl\Tenancy\Events\DatabaseDeleted' => 'DatabaseDeleted',
+    'Stancl\Tenancy\Events\TenancyInitialized' => 'TenancyInitialized',
+    'Stancl\Tenancy\Events\TenancyEnded' => 'TenancyEnded',
+    'Stancl\Tenancy\Events\DomainCreated' => 'DomainCreated',
+    'Stancl\Tenancy\Listeners\BootstrapTenancy' => 'BootstrapTenancy',
+    'Stancl\Tenancy\Listeners\RevertToCentralContext' => 'RevertToCentralContext',
+    'Stancl\Tenancy\Jobs\CreateDatabase' => 'CreateDatabase',
+    'Stancl\Tenancy\Jobs\MigrateDatabase' => 'MigrateDatabase',
+    'Stancl\Tenancy\Jobs\SeedDatabase' => 'SeedDatabase',
+    'Stancl\Tenancy\Jobs\DeleteDatabase' => 'DeleteDatabase',
+    'Stancl\JobPipeline\JobPipeline' => 'JobPipeline',
+    'Stancl\Tenancy\Exceptions\TenantCouldNotBeIdentifiedOnDomainException' => 'TenantCouldNotBeIdentifiedOnDomainException',
+    'Stancl\Tenancy\Exceptions\TenantCouldNotBeIdentifiedByPathException' => 'TenantCouldNotBeIdentifiedByPathException',
+    'Stancl\Tenancy\Exceptions\TenantCouldNotBeIdentifiedById' => 'TenantCouldNotBeIdentifiedById',
+    'Stancl\Tenancy\Exceptions\NotASubdomainException' => 'NotASubdomainException',
+    'Stancl\Tenancy\Exceptions\DomainOccupiedByOtherTenantException' => 'DomainOccupiedByOtherTenantException',
+    'Stancl\Tenancy\Exceptions\TenantDatabaseAlreadyExistsException' => 'TenantDatabaseAlreadyExistsException',
+    'Stancl\Tenancy\Exceptions\TenantDatabaseDoesNotExistException' => 'TenantDatabaseDoesNotExistException',
+    'App\Providers\TenancyServiceProvider' => 'TenancyServiceProvider',
+] as $__alias => $__class) { class_alias($__class, $__alias); }
+foreach (['Illuminate\Database\Seeder' => 'Seeder', 'Illuminate\Support\Facades\Artisan' => 'Artisan'] as $__alias => $__class) {
+    if (class_exists($__class) && !class_exists($__alias)) class_alias($__class, $__alias);
+}
+unset($__alias, $__class);

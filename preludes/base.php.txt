@@ -1,0 +1,125 @@
+<?php
+/* ---- Lab base runtime: always loaded first. ---- */
+
+class LabHalt extends \Exception {}
+
+$GLOBALS['__lab_panels'] = [];
+$GLOBALS['__lab_trace'] = [];
+$GLOBALS['__lab_finishers'] = [];
+
+/** Record a pass/fail check shown in the Checks panel. */
+function lab_check($ok, string $message): bool
+{
+    echo "\n@@LAB:CHECK@@" . json_encode(['ok' => (bool) $ok, 'msg' => $message], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) . "\n";
+    return (bool) $ok;
+}
+
+/** Everything the learner's code echoed (available inside tests). */
+function lab_output(): string
+{
+    return $GLOBALS['__lab_output'] ?? '';
+}
+
+/** Send structured data to a side panel (tables, trace, ...). */
+function lab_panel(string $name, $data): void
+{
+    $GLOBALS['__lab_panels'][$name] = $data;
+}
+
+/** Add one line to the "What happened" trace panel. kind: info|ok|deny|sql|event|step */
+function lab_trace(string $message, string $kind = 'info'): void
+{
+    $GLOBALS['__lab_trace'][] = ['kind' => $kind, 'msg' => $message];
+}
+
+/** Register a callback that runs right before panels are emitted. */
+function lab_on_finish(callable $cb): void
+{
+    $GLOBALS['__lab_finishers'][] = $cb;
+}
+
+function lab_emit_panels(): void
+{
+    foreach ($GLOBALS['__lab_finishers'] as $cb) {
+        try { $cb(); } catch (\Throwable $e) { /* never break the run */ }
+    }
+    if ($GLOBALS['__lab_trace']) {
+        $GLOBALS['__lab_panels']['trace'] = $GLOBALS['__lab_trace'];
+    }
+    foreach ($GLOBALS['__lab_panels'] as $name => $data) {
+        echo "\n@@LAB:PANEL@@" . json_encode(['name' => $name, 'data' => $data], JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR) . "\n";
+    }
+    echo "\n@@LAB:DONE@@\n";
+}
+
+/** Line number inside the learner's code for an exception, if we can find it. */
+function lab_user_line(\Throwable $e): ?int
+{
+    if (str_contains($e->getFile(), "eval()'d code")) return $e->getLine();
+    foreach ($e->getTrace() as $frame) {
+        if (isset($frame['file']) && str_contains($frame['file'], "eval()'d code")) return $frame['line'] ?? null;
+    }
+    return null;
+}
+
+function lab_format_error(\Throwable $e): string
+{
+    $line = lab_user_line($e);
+    $class = (new \ReflectionClass($e))->getShortName();
+    $kind = $e instanceof \ParseError ? 'Parse error' : "Uncaught $class";
+    return "\n" . $kind . ': ' . $e->getMessage() . ($line ? " (line $line)" : '') . "\n";
+}
+
+function lab_export($value, int $depth = 0): string
+{
+    $pad = str_repeat('  ', $depth);
+    if (is_null($value)) return 'null';
+    if (is_bool($value)) return $value ? 'true' : 'false';
+    if (is_string($value)) return '"' . $value . '"';
+    if (is_int($value) || is_float($value)) return (string) $value;
+    if ($value instanceof \Closure) return 'Closure';
+    if (is_object($value) && method_exists($value, 'labDump')) return $value->labDump($depth);
+    if (is_array($value) || is_object($value)) {
+        $isObj = is_object($value);
+        $items = $isObj ? get_object_vars($value) : $value;
+        $head = $isObj ? get_class($value) . ' {' : 'array:' . count($items) . ' [';
+        if (!$items) return $isObj ? get_class($value) . ' {}' : '[]';
+        if ($depth > 4) return $head . ' … ' . ($isObj ? '}' : ']');
+        $out = $head . "\n";
+        foreach ($items as $k => $v) {
+            $key = $isObj ? '+' . $k : (is_int($k) ? $k : '"' . $k . '"');
+            $out .= $pad . '  ' . $key . ' => ' . lab_export($v, $depth + 1) . "\n";
+        }
+        return $out . $pad . ($isObj ? '}' : ']');
+    }
+    return var_export($value, true);
+}
+
+if (!function_exists('dump')) {
+    /** Laravel-style dump(): pretty-print values and keep going. */
+    function dump(...$values)
+    {
+        foreach ($values as $v) echo lab_export($v) . "\n";
+        return $values[0] ?? null;
+    }
+}
+
+if (!function_exists('dd')) {
+    /** Laravel-style dd(): dump and die (stops your script, checks still run). */
+    function dd(...$values)
+    {
+        foreach ($values as $v) echo lab_export($v) . "\n";
+        throw new LabHalt('dd');
+    }
+}
+
+/* The browser PHP (php-wasm) has no mbstring extension: small UTF-8 polyfills. */
+if (!function_exists('mb_strlen')) {
+    function mb_strlen($s, $enc = null): int { return preg_match_all('/./us', (string) $s); }
+    function mb_substr($s, $start, $length = null, $enc = null): string { $chars = preg_split('//u', (string) $s, -1, PREG_SPLIT_NO_EMPTY); return implode('', array_slice($chars, $start, $length)); }
+    function mb_strtolower($s, $enc = null): string { return strtolower((string) $s); }
+    function mb_strtoupper($s, $enc = null): string { return strtoupper((string) $s); }
+    function mb_str_split($s, $len = 1, $enc = null): array { return array_map('implode', array_chunk(preg_split('//u', (string) $s, -1, PREG_SPLIT_NO_EMPTY), $len)); }
+    function mb_strpos($h, $n, $o = 0, $enc = null) { $p = strpos((string) $h, (string) $n, strlen(mb_substr($h, 0, $o))); return $p === false ? false : mb_strlen(substr($h, 0, $p)); }
+    function mb_str_pad($s, $len, $pad = ' ', $type = STR_PAD_RIGHT, $enc = null): string { return str_pad($s, strlen($s) - mb_strlen($s) + $len, $pad, $type); }
+}

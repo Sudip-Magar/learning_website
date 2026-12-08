@@ -1,0 +1,365 @@
+<?php
+/* =====================================================================
+   Livewire Lite: the server half of Livewire 3's request cycle.
+   The browser half lives in js/livewire-sim.js. Every click or input
+   that talks to the server becomes one PHP run of:
+     verify checksum → new Component → boot() → hydrate public properties
+     → apply updates (updating/updated hooks) → run method calls
+     → render Blade → dehydrate public properties → new snapshot + checksum
+   ===================================================================== */
+
+#[\Attribute(\Attribute::TARGET_PROPERTY)]
+class Validate { public function __construct(public $rule = null, public $as = null, public $message = null, public $onUpdate = true) {} }
+#[\Attribute(\Attribute::TARGET_PROPERTY)]
+class Locked {}
+#[\Attribute(\Attribute::TARGET_METHOD)]
+class Computed { public function __construct(public $persist = false, public $seconds = 3600, public $cache = false) {} }
+#[\Attribute(\Attribute::TARGET_METHOD | \Attribute::IS_REPEATABLE)]
+class On { public function __construct(public string $event) {} }
+#[\Attribute(\Attribute::TARGET_METHOD)]
+class Renderless {}
+#[\Attribute(\Attribute::TARGET_CLASS)]
+class Title { public function __construct(public string $content) {} }
+#[\Attribute(\Attribute::TARGET_CLASS)]
+class Layout { public function __construct(public string $name) {} }
+
+class CorruptComponentPayloadException extends \Exception {}
+class CannotUpdateLockedPropertyException extends \Exception {}
+class MethodNotFoundException extends \Exception {}
+class PropertyNotFoundException extends \Exception {}
+
+abstract class Component
+{
+    protected ?MessageBag $__errorBag = null;
+    protected array $__effects = ['dispatches' => [], 'redirect' => null, 'skipRender' => false];
+    protected array $__computed = [];
+    protected string $__id = '';
+
+    public function getId(): string { return $this->__id; }
+    public function setId(string $id): void { $this->__id = $id; }
+    public function getName(): string { return Livewire::nameFor(static::class); }
+
+    /* ---------- errors & validation ---------- */
+    public function getErrorBag(): MessageBag { return $this->__errorBag ??= new MessageBag(); }
+    public function setErrorBag(MessageBag $bag): void { $this->__errorBag = $bag; }
+    public function addError(string $field, string $message): void { $this->getErrorBag()->add($field, $message); }
+    public function resetErrorBag($fields = null): void
+    {
+        if ($fields === null) { $this->__errorBag = new MessageBag(); return; }
+        $keep = array_diff_key($this->getErrorBag()->messages(), array_flip((array) $fields));
+        $this->__errorBag = new MessageBag($keep);
+    }
+    public function resetValidation($fields = null): void { $this->resetErrorBag($fields); }
+
+    /** Rules from rules() / $rules / #[Validate] attributes, in that order of priority. */
+    public function getRules(): array
+    {
+        if (method_exists($this, 'rules')) return $this->rules();
+        if (property_exists($this, 'rules')) return $this->rules;
+        $rules = [];
+        foreach ((new \ReflectionClass($this))->getProperties(\ReflectionProperty::IS_PUBLIC) as $p) {
+            foreach ($p->getAttributes(Validate::class, ReflectionAttribute::IS_INSTANCEOF) as $a) $rules[$p->getName()] = $a->newInstance()->rule;
+        }
+        return $rules;
+    }
+    protected function getValidationMessages(): array
+    {
+        if (method_exists($this, 'messages')) return $this->messages();
+        $out = [];
+        foreach ((new \ReflectionClass($this))->getProperties(\ReflectionProperty::IS_PUBLIC) as $p) {
+            foreach ($p->getAttributes(Validate::class, ReflectionAttribute::IS_INSTANCEOF) as $a) {
+                $msg = $a->newInstance()->message;
+                if (is_string($msg)) $out[$p->getName()] = $msg;
+                elseif (is_array($msg)) foreach ($msg as $rule => $m) $out[$p->getName() . '.' . $rule] = $m;
+            }
+        }
+        return $out;
+    }
+    protected function getValidationAttributes(): array
+    {
+        $out = method_exists($this, 'validationAttributes') ? $this->validationAttributes() : [];
+        foreach ((new \ReflectionClass($this))->getProperties(\ReflectionProperty::IS_PUBLIC) as $p) {
+            foreach ($p->getAttributes(Validate::class, ReflectionAttribute::IS_INSTANCEOF) as $a) if ($as = $a->newInstance()->as) $out[$p->getName()] = $as;
+        }
+        return $out;
+    }
+    public function validate($rules = null, array $messages = [], array $attributes = []): array
+    {
+        $rules ??= $this->getRules();
+        $data = [];
+        foreach (array_keys($rules) as $field) $data[$field] = data_get($this->publicData(), $field);
+        $v = Validator::make($data, $rules, $messages ?: $this->getValidationMessages(), $attributes ?: $this->getValidationAttributes());
+        $this->resetErrorBag(array_keys($rules));
+        if ($v->fails()) {
+            foreach ($v->errors()->messages() as $f => $ms) foreach ($ms as $m) $this->addError($f, $m);
+            lab_trace('validate(): failed → ' . implode(' | ', $v->errors()->all()), 'deny');
+            throw new ValidationException($v);
+        }
+        lab_trace('validate(): passed', 'ok');
+        return $v->validated();
+    }
+    public function validateOnly(string $field, $rules = null, array $messages = [], array $attributes = []): array
+    {
+        $rules ??= $this->getRules();
+        if (!isset($rules[$field])) return [];
+        return $this->validate([$field => $rules[$field]], $messages, $attributes);
+    }
+
+    /* ---------- helpers available in components ---------- */
+    public function reset(...$properties): void
+    {
+        $properties = is_array($properties[0] ?? null) ? $properties[0] : $properties;
+        $fresh = (new \ReflectionClass($this))->newInstanceWithoutConstructor();
+        $defaults = (new \ReflectionClass($this))->getDefaultProperties();
+        foreach ($properties ?: array_keys($this->publicData()) as $p) {
+            if (array_key_exists($p, $defaults)) $this->{$p} = $defaults[$p];
+        }
+        lab_trace('reset(' . implode(', ', $properties) . ')', 'info');
+    }
+    public function only(array $props): array { return array_intersect_key($this->publicData(), array_flip($props)); }
+    public function all(): array { return $this->publicData(); }
+    public function fill(array $values): void { foreach ($values as $k => $v) if (property_exists($this, $k)) $this->{$k} = $v; }
+    public function dispatch(string $event, ...$params): void
+    {
+        $this->__effects['dispatches'][] = ['name' => $event, 'params' => $params];
+        lab_trace("dispatch('$event')" . ($params ? ' with ' . json_encode($params) : '') . ' → sent to the browser as an effect', 'event');
+    }
+    public function redirect(string $url, bool $navigate = false): void { $this->__effects['redirect'] = $url; lab_trace("redirect('$url')", 'event'); }
+    public function redirectRoute(string $name, $params = []): void { $this->redirect(route($name, $params)); }
+    public function skipRender(): void { $this->__effects['skipRender'] = true; }
+    public function getEffects(): array { return $this->__effects; }
+
+    /** Public, non-static properties declared on the component: this is the state that travels to the browser. */
+    public function publicData(): array
+    {
+        $out = [];
+        foreach ((new \ReflectionClass($this))->getProperties(\ReflectionProperty::IS_PUBLIC) as $p) {
+            if ($p->isStatic()) continue;
+            $out[$p->getName()] = $p->isInitialized($this) ? $p->getValue($this) : null;
+        }
+        return $out;
+    }
+
+    /** $this->total for #[Computed] methods (memoized for this request). */
+    public function __get($name)
+    {
+        if (method_exists($this, $name)) {
+            $ref = new \ReflectionMethod($this, $name);
+            if ($ref->getAttributes(Computed::class, ReflectionAttribute::IS_INSTANCEOF)) {
+                if (!array_key_exists($name, $this->__computed)) {
+                    lab_trace("computed property \$this->$name evaluated (memoized for the rest of this request)", 'info');
+                    $this->__computed[$name] = $this->{$name}();
+                }
+                return $this->__computed[$name];
+            }
+        }
+        throw new PropertyNotFoundException("Property [\$$name] not found on component: [" . $this->getName() . ']');
+    }
+
+    /** Render with $this bound to the component, exactly like Livewire does. */
+    public function renderToHtml(): string
+    {
+        $view = method_exists($this, 'render') ? $this->render() : view('livewire.' . $this->getName());
+        if (is_string($view)) { $template = $view; $data = []; }
+        elseif ($view instanceof View) {
+            if (!isset(View::$views[$view->name])) throw new \InvalidArgumentException("View [{$view->name}] not found. In the lab the view is your .blade.php tab, registered as 'livewire." . $this->getName() . "'.");
+            $template = View::$views[$view->name]; $data = $view->getData();
+        } else throw new \LogicException('render() must return a view() or a Blade string.');
+        $data = array_merge($this->publicData(), $data, ['errors' => $this->getErrorBag()]);
+        $compiled = Blade::compile($template);
+        $fn = function ($__compiled, $__data) {
+            extract($__data, EXTR_SKIP);
+            $__loopStack = [];
+            $__level = ob_get_level();
+            ob_start();
+            try { eval('?>' . $__compiled); }
+            catch (\Throwable $__e) { while (ob_get_level() > $__level) ob_end_clean(); throw $__e; }
+            return ob_get_clean();
+        };
+        return \Closure::bind($fn, $this, static::class)($compiled, $data);
+    }
+}
+
+class Livewire
+{
+    public const SECRET = 'lab-app-key';
+    public static array $components = [];
+
+    public static function nameFor(string $class): string
+    {
+        return strtolower(preg_replace('/(?<!^)[A-Z]/', '-$0', class_basename($class)));
+    }
+    public static function component(string $name, string $class): void { static::$components[$name] = $class; }
+    public static function checksum(array $snapshot): string
+    {
+        unset($snapshot['checksum']);
+        return hash_hmac('sha256', json_encode($snapshot), static::SECRET);
+    }
+    protected static function listeners(Component $c): array
+    {
+        $out = [];
+        foreach ((new \ReflectionClass($c))->getMethods(\ReflectionMethod::IS_PUBLIC) as $m) {
+            foreach ($m->getAttributes(On::class, ReflectionAttribute::IS_INSTANCEOF) as $a) $out[$a->newInstance()->event] = $m->getName();
+        }
+        return $out;
+    }
+    protected static function assertSerializable(string $name, $value, string $path = ''): void
+    {
+        if (is_object($value)) {
+            throw new \Exception('Property type not supported in Livewire for property: [' . json_encode([$path ?: $name => get_class($value)]) . "]. Public properties can only hold strings, numbers, booleans, null and arrays (real Livewire also supports models, collections, enums, dates…). Keep objects in a protected property or a #[Computed] method.");
+        }
+        if (is_array($value)) foreach ($value as $k => $v) static::assertSerializable($name, $v, ($path ?: $name) . ".$k");
+    }
+
+    /** Entry point called by the browser runtime for one round-trip. Emits a 'livewire' panel. */
+    public static function handle(string $class, array $request, string $template): void
+    {
+        $name = static::nameFor($class);
+        View::add('livewire.' . $name, $template);
+        $response = ['ok' => true];
+        try {
+            if (!class_exists($class)) throw new \Exception("Component class [$class] not found.");
+            if (!is_subclass_of($class, Component::class)) throw new \Exception("[$class] must extend Livewire\\Component.");
+            /** @var Component $c */
+            $c = new $class();
+            $isMount = ($request['type'] ?? '') === 'mount';
+            if ($isMount) {
+                $c->setId(substr(hash('crc32b', $class . microtime()), 0, 8) . 'lw');
+                lab_trace("new $class (mount request: the component is created for the first time)", 'step');
+                if (method_exists($c, 'boot')) { $c->boot(); lab_trace('boot()', 'step'); }
+                if (method_exists($c, 'mount')) { app()->call([$c, 'mount'], $request['params'] ?? []); lab_trace('mount(' . (($request['params'] ?? []) ? json_encode($request['params']) : '') . ')', 'step'); }
+            } else {
+                $snap = $request['snapshot'];
+                $expected = static::checksum($snap);
+                if (!hash_equals($expected, (string) ($snap['checksum'] ?? ''))) {
+                    lab_trace('checksum mismatch: the snapshot was changed in the browser → request rejected', 'deny');
+                    throw new CorruptComponentPayloadException("Livewire encountered corrupt data when trying to hydrate the [$name] component. Ensure that the [name, id, data] of the Livewire component wasn't tampered with between requests.");
+                }
+                lab_trace('checksum verified: the snapshot is exactly what the server sent last time', 'ok');
+                $c->setId($snap['memo']['id']);
+                lab_trace("new $class (a fresh object: nothing from the last request survives except the snapshot)", 'step');
+                if (method_exists($c, 'boot')) { $c->boot(); lab_trace('boot()', 'step'); }
+                foreach ($snap['data'] as $prop => $value) {
+                    if (property_exists($c, $prop)) $c->{$prop} = $value;
+                }
+                if (!empty($snap['memo']['errors'])) $c->setErrorBag(new MessageBag($snap['memo']['errors']));
+                lab_trace('hydrate public properties from snapshot: ' . static::short($snap['data']), 'step');
+                if (method_exists($c, 'hydrate')) { $c->hydrate(); lab_trace('hydrate()', 'step'); }
+
+                foreach ($request['updates'] ?? [] as $prop => $value) static::applyUpdate($c, $prop, $value);
+
+                foreach ($request['calls'] ?? [] as $call) {
+                    try { static::call($c, $call['method'], $call['params'] ?? []); }
+                    catch (ValidationException $e) { lab_trace('ValidationException caught by Livewire → errors go to $errors, the component re-renders', 'deny'); }
+                }
+            }
+            if (method_exists($c, 'rendering')) $c->rendering(null, []);
+            $html = $c->getEffects()['skipRender'] ? null : $c->renderToHtml();
+            if ($html !== null) {
+                lab_trace('render() → Blade compiled + evaluated (' . strlen($html) . ' bytes of HTML)', 'step');
+                $html = preg_replace('/^(\s*<[a-zA-Z][\w-]*)/', '$1 wire:id="' . $c->getId() . '"', $html, 1);
+            } else lab_trace('skipRender(): no HTML sent back', 'info');
+            if (method_exists($c, 'dehydrate')) { $c->dehydrate(); lab_trace('dehydrate()', 'step'); }
+            $data = $c->publicData();
+            foreach ($data as $k => $v) static::assertSerializable($k, $v);
+            $snapshot = ['data' => $data, 'memo' => ['id' => $c->getId(), 'name' => $name, 'errors' => $c->getErrorBag()->messages()]];
+            $snapshot['checksum'] = static::checksum($snapshot);
+            lab_trace('dehydrate public properties → new snapshot: ' . static::short($data) . ' (signed with a checksum)', 'step');
+            $effects = $c->getEffects();
+            $response += [
+                'snapshot' => $snapshot,
+                'effects' => ['html' => $html, 'dispatches' => $effects['dispatches'], 'redirect' => $effects['redirect'], 'listeners' => static::listeners($c)],
+                'computed' => static::computedValues($c),
+            ];
+        } catch (\Throwable $e) {
+            $line = lab_user_line($e);
+            $response = ['ok' => false, 'error' => (new \ReflectionClass($e))->getShortName() . ': ' . $e->getMessage() . ($line ? " (line $line)" : '')];
+            lab_trace('error: ' . $response['error'], 'deny');
+        }
+        lab_panel('livewire', $response);
+    }
+
+    protected static function computedValues(Component $c): array
+    {
+        $out = [];
+        foreach ((new \ReflectionClass($c))->getMethods() as $m) {
+            if ($m->getAttributes(Computed::class, ReflectionAttribute::IS_INSTANCEOF) && $m->getNumberOfRequiredParameters() === 0) {
+                try { $v = $c->__get($m->getName()); $out[$m->getName()] = is_object($v) ? (method_exists($v, 'toArray') ? $v->toArray() : get_class($v)) : $v; } catch (\Throwable $e) {}
+            }
+        }
+        return $out;
+    }
+
+    protected static function short($data): string
+    {
+        $s = json_encode($data, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        return strlen($s) > 160 ? substr($s, 0, 157) . '…' : $s;
+    }
+
+    protected static function applyUpdate(Component $c, string $prop, $value): void
+    {
+        $root = explode('.', $prop)[0];
+        if (!property_exists($c, $root) || !(new \ReflectionProperty($c, $root))->isPublic()) {
+            throw new PropertyNotFoundException("Property [\$$root] not found on component: [" . $c->getName() . ']');
+        }
+        $ref = new \ReflectionProperty($c, $root);
+        if ($ref->getAttributes(Locked::class, ReflectionAttribute::IS_INSTANCEOF)) {
+            lab_trace("blocked: \$$root is #[Locked], the browser may not change it", 'deny');
+            throw new CannotUpdateLockedPropertyException("Cannot update locked property: [$root]");
+        }
+        $studly = Str::studly(str_replace('.', '_', $prop));
+        if (method_exists($c, 'updating')) $c->updating($prop, $value);
+        if (method_exists($c, 'updating' . $studly)) $c->{'updating' . $studly}($value);
+        $old = $c->{$root};
+        if ($root === $prop) {
+            $type = $ref->getType();
+            if ($type instanceof \ReflectionNamedType && $value !== null) {
+                $value = match ($type->getName()) { 'int' => (int) $value, 'float' => (float) $value, 'bool' => (bool) $value, 'string' => (string) $value, default => $value };
+            }
+            $c->{$root} = $value;
+        } else {
+            $arr = $c->{$root};
+            $ref2 = &$arr;
+            foreach (array_slice(explode('.', $prop), 1) as $seg) { if (!is_array($ref2)) $ref2 = []; $ref2 = &$ref2[$seg]; }
+            $ref2 = $value;
+            unset($ref2);
+            $c->{$root} = $arr;
+        }
+        lab_trace("update \$$prop: " . json_encode($old) . ' → ' . json_encode($value), 'event');
+        foreach ($ref->getAttributes(Validate::class, ReflectionAttribute::IS_INSTANCEOF) as $a) {
+            if ($a->newInstance()->onUpdate) {
+                try { $c->validateOnly($root); } catch (ValidationException $e) {}
+            }
+        }
+        if (method_exists($c, 'updated')) { $c->updated($prop, $value); lab_trace("updated('$prop') hook", 'step'); }
+        if (method_exists($c, 'updated' . $studly)) { $c->{'updated' . $studly}($value); lab_trace("updated$studly() hook", 'step'); }
+    }
+
+    protected static function call(Component $c, string $method, array $params): void
+    {
+        if ($method === '$refresh') { lab_trace('$refresh: no method, just re-render', 'event'); return; }
+        if ($method === '$set') { static::applyUpdate($c, $params[0], $params[1] ?? null); return; }
+        if ($method === '$toggle') { static::applyUpdate($c, $params[0], !$c->{$params[0]}); return; }
+        $blocked = ['mount', 'boot', 'hydrate', 'dehydrate', 'render', 'rendering', 'rendered', 'updating', 'updated'];
+        if (!method_exists($c, $method) || in_array($method, $blocked, true) || method_exists(Component::class, $method) && !in_array($method, ['reset', 'resetValidation'], true)) {
+            throw new MethodNotFoundException("Unable to call component method. Public method [$method] not found on component [" . $c->getName() . ']');
+        }
+        $ref = new \ReflectionMethod($c, $method);
+        if (!$ref->isPublic()) {
+            lab_trace("blocked: $method() is not public, so the browser can't call it", 'deny');
+            throw new MethodNotFoundException("Unable to call component method. Public method [$method] not found on component [" . $c->getName() . ']');
+        }
+        lab_trace("call $method(" . implode(', ', array_map(fn ($p) => json_encode($p), $params)) . ')', 'event');
+        app()->call([$c, $method], array_combine(array_slice(array_map(fn ($p) => $p->getName(), $ref->getParameters()), 0, count($params)), array_slice($params, 0, count($ref->getParameters()))) ?: []);
+        if ($ref->getAttributes(Renderless::class, ReflectionAttribute::IS_INSTANCEOF)) $c->skipRender();
+    }
+}
+
+foreach ([
+    'Livewire\Component' => 'Component', 'Livewire\Livewire' => 'Livewire',
+    'Livewire\Attributes\Validate' => 'Validate', 'Livewire\Attributes\Locked' => 'Locked',
+    'Livewire\Attributes\Computed' => 'Computed', 'Livewire\Attributes\On' => 'On',
+    'Livewire\Attributes\Renderless' => 'Renderless', 'Livewire\Attributes\Title' => 'Title',
+    'Livewire\Attributes\Layout' => 'Layout',
+] as $__alias => $__class) { class_alias($__class, $__alias); }
+unset($__alias, $__class);
