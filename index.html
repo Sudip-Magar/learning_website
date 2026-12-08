@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Laravel Lab</title>
-<meta name="claude:search" content="An interactive coding lab for learning PHP, Laravel, Livewire, Alpine.js, Spatie permission and multi-tenancy by writing real code in the browser. Each lesson explains how the feature works inside, gives step-by-step tasks, hints and automatic checks, and shows the database tables, request trace and Livewire network traffic live. Like an interactive tutorial or coding playground with a progress tracker.">
+<title>Code Lab</title>
+<meta name="claude:search" content="An interactive coding lab for learning web development by writing real code in the browser: HTML, CSS, JavaScript, jQuery, Bootstrap, Tailwind CSS, React, Next.js, PHP, Laravel, Livewire, Alpine.js, Spatie permission and multi-tenancy. Each lesson explains how the feature works inside, gives step-by-step tasks, hints and automatic checks, and shows a live preview, console, server render trace, database tables and network traffic. Like an interactive tutorial or coding playground with a progress tracker.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
@@ -13,9 +13,9 @@
 </head>
 <body>
 <header class="top">
-  <a class="brand" href="#home" aria-label="Laravel Lab home">
+  <a class="brand" href="#home" aria-label="Code Lab home">
     <svg viewBox="0 0 32 32" width="28" height="28" aria-hidden="true"><rect x="3" y="3" width="26" height="26" rx="6" fill="var(--brick)"/><path d="M10 9v14h12" fill="none" stroke="#fff" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/><circle cx="21" cy="11" r="2.6" fill="#fff"/></svg>
-    <span>Laravel Lab</span>
+    <span>Code Lab</span>
   </a>
   <nav class="top-nav" id="topNav" aria-label="Tracks"></nav>
   <div class="top-progress" id="topProgress" title="Lessons completed"></div>
@@ -26,7 +26,7 @@
 
 <main id="app">
   <section class="boot">
-    <h1>Laravel Lab</h1>
+    <h1>Code Lab</h1>
     <p>Loading lessons…</p>
     <noscript><p>This lab needs JavaScript.</p></noscript>
   </section>
@@ -37,7 +37,16 @@
 <!-- order matters: anything that listens for alpine:init must load before Alpine itself -->
 <script defer src="js/lab-core.js"></script>
 <script defer src="js/livewire-sim.js"></script>
+<script defer src="js/frame.js"></script>
 <script defer src="js/preludes.js"></script>
+<script defer src="lessons/html.js"></script>
+<script defer src="lessons/css.js"></script>
+<script defer src="lessons/javascript.js"></script>
+<script defer src="lessons/jquery.js"></script>
+<script defer src="lessons/bootstrap.js"></script>
+<script defer src="lessons/tailwind.js"></script>
+<script defer src="lessons/react.js"></script>
+<script defer src="lessons/nextjs.js"></script>
 <script defer src="lessons/php.js"></script>
 <script defer src="lessons/laravel.js"></script>
 <script defer src="lessons/alpine.js"></script>
@@ -48,6 +57,7 @@
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/xml/xml.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/javascript/javascript.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/css/css.min.js"></script>
+<script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/jsx/jsx.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/htmlmixed/htmlmixed.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/clike/clike.min.js"></script>
 <script defer src="https://cdnjs.cloudflare.com/ajax/libs/codemirror/5.65.18/mode/php/php.min.js"></script>

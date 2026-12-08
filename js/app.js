@@ -24,6 +24,16 @@
   }
   const doneCount = (t) => t.lessons.filter((l) => store.done[l.id]).length;
   const firstOpen = (t) => t.lessons.find((l) => !store.done[l.id]) || t.lessons[0];
+  const GROUPS = [
+    { id: 'web', title: 'Web basics' },
+    { id: 'libs', title: 'CSS & JS libraries' },
+    { id: 'react', title: 'React & Next.js' },
+    { id: 'laravel', title: 'PHP & Laravel' },
+  ];
+  const groupOf = (t) => t.group || 'laravel';
+  const tracksIn = (g) => LAB.tracks.filter((t) => groupOf(t) === g && t.lessons.length);
+  const FRAME_KINDS = ['web', 'react', 'next'];
+  const isFrame = (l) => FRAME_KINDS.includes(l.kind);
 
   /* ------------------------------------------------------------ PHP runtime */
   let phpPromise = null;
@@ -106,7 +116,12 @@
 
   /* ------------------------------------------------------------ header */
   function renderHeader(activeTrack) {
-    $('#topNav').innerHTML = LAB.tracks.map((t) => `<a href="#${firstOpen(t).id}" ${t.id === activeTrack ? 'aria-current="true"' : ''}>${esc(t.title)}</a>`).join('');
+    const activeGroup = activeTrack && trackById[activeTrack] ? groupOf(trackById[activeTrack]) : null;
+    $('#topNav').innerHTML = GROUPS.filter((g) => tracksIn(g.id).length).map((g) => {
+      const ts = tracksIn(g.id);
+      const t = (activeGroup === g.id && trackById[activeTrack]) || ts.find((x) => doneCount(x) < x.lessons.length) || ts[0];
+      return `<a href="#${firstOpen(t).id}" title="${esc(ts.map((x) => x.title).join(', '))}" ${g.id === activeGroup ? 'aria-current="true"' : ''}>${esc(g.title)}</a>`;
+    }).join('');
     const done = lessons.filter((l) => store.done[l.id]).length;
     $('#topProgress').innerHTML = `<b>${done}</b> of ${lessons.length} lessons done`;
   }
@@ -117,15 +132,15 @@
     current = null;
     renderHeader(null);
     $('#menuBtn').style.visibility = 'hidden';
-    document.title = 'Laravel Lab';
+    document.title = 'Code Lab';
     const last = store.last && byId[store.last];
     const next = last && !store.done[last.id] ? last : lessons.find((l) => !store.done[l.id]) || lessons[0];
     $('#app').innerHTML = `
       <section class="home-hero">
         <div>
-          <h1>Learn Laravel by writing it, and watch what it does</h1>
-          <p>Every lesson explains how a feature works under the hood, then hands you the keyboard. You write real PHP, Blade, Livewire and Alpine code, run it in your browser, and the checks tell you when it works.</p>
-          <p>Next to your code you can see the database tables change, every gate and middleware decision, and each Livewire request going over the wire.</p>
+          <h1>Learn web development by writing it, and watch what it does</h1>
+          <p>Every lesson explains how a feature works under the hood, then hands you the keyboard. You write real HTML, CSS, JavaScript, React, Next.js, PHP and Laravel code, run it in your browser, and the checks tell you when it works.</p>
+          <p>Next to your code you see the live page, the console, what the server rendered, the database tables, and each request going over the wire.</p>
           <div class="cta">
             ${next ? `<a class="btn primary" href="#${next.id}">${store.last ? 'Continue' : 'Start'}: ${esc(next.title)}</a>` : ''}
             <a class="btn" href="#tracks">See all tracks</a>
@@ -151,9 +166,9 @@
         </div>
       </section>
       <section class="tracks" id="tracks">
-        <h2>Tracks</h2>
+        ${GROUPS.filter((g) => tracksIn(g.id).length).map((g) => `<h2 id="group-${g.id}">${esc(g.title)}</h2>
         <div class="track-grid">
-          ${LAB.tracks.map((t) => {
+          ${tracksIn(g.id).map((t) => {
             const d = doneCount(t);
             return `<article class="track">
               <h3>${esc(t.title)} <small>${d} / ${t.lessons.length}</small></h3>
@@ -162,11 +177,11 @@
               <ul class="lesson-list">${t.lessons.map((l) => `<li><a href="#${l.id}"><span class="dot ${store.done[l.id] ? 'done' : ''}"></span>${esc(l.title)}</a></li>`).join('')}</ul>
             </article>`;
           }).join('')}
-        </div>
+        </div>`).join('')}
       </section>
       <section class="home-note">
-        <p>PHP runs inside your browser with WebAssembly (php-wasm, PHP 8.4). The first PHP lesson downloads about 13 MB once; after that runs take a fraction of a second.</p>
-        <p>Laravel, Livewire and the packages run on a small teaching version of their real APIs, so the code you write is the code you'd write in a real app. Each lesson's "In a real Laravel app" section shows the real install steps, files and commands.</p>
+        <p>HTML, CSS and JavaScript lessons run in a real browser frame next to the editor. React and Next.js code is compiled in your browser with Babel; React 19 loads from a CDN. PHP runs inside your browser with WebAssembly (php-wasm, PHP 8.4): the first PHP lesson downloads about 13 MB once.</p>
+        <p>Next.js, Laravel, Livewire and the Laravel packages run on small teaching versions of their real APIs, so the code you write is the code you'd write in a real app. Each lesson's "real project" section shows the real install steps, files and commands.</p>
         <p>Progress and your code are saved in this browser.</p>
       </section>`;
     window.scrollTo(0, 0);
@@ -180,7 +195,7 @@
         lineNumbers: true, indentUnit: 4, tabSize: 4, indentWithTabs: false, autoCloseBrackets: true, matchBrackets: true, styleActiveLine: true,
         extraKeys: {
           'Ctrl-Enter': onRun, 'Cmd-Enter': onRun,
-          Tab: (c) => (c.somethingSelected() ? c.indentSelection('add') : c.replaceSelection('    ')),
+          Tab: (c) => (c.somethingSelected() ? c.indentSelection('add') : c.replaceSelection(' '.repeat(c.getOption('indentUnit')))),
           'Shift-Tab': (c) => c.indentSelection('subtract'),
         },
       });
@@ -200,6 +215,8 @@
     return {
       open(key, value, mode) {
         if (cm) {
+          const unit = /php/.test(mode) ? 4 : 2;
+          cm.setOption('indentUnit', unit); cm.setOption('tabSize', unit);
           if (!docs[key]) docs[key] = window.CodeMirror.Doc(value, mode);
           active = key;
           cm.swapDoc(docs[key]);
@@ -317,7 +334,17 @@
       { key: 'blade', name: 'resources/views/livewire/' + kebab(l.component || 'component') + '.blade.php', mode: 'htmlmixed' },
     ],
   };
-  const asFiles = (l, v) => (l.kind === 'livewire' ? { ...v } : l.kind === 'alpine' ? { html: v } : { php: v });
+  const DEFAULT_FILE = { web: 'index.html', react: 'App.jsx', next: 'app/page.jsx' };
+  const modeFor = (name) => /\.php$/.test(name) ? 'application/x-httpd-php' : /\.html?$/.test(name) ? 'htmlmixed' : /\.css$/.test(name) ? 'css' : /\.jsx$/.test(name) ? 'jsx' : 'javascript';
+  const asFiles = (l, v) => {
+    if (isFrame(l)) return typeof v === 'string' ? { [DEFAULT_FILE[l.kind]]: v } : { ...(v || {}) };
+    return l.kind === 'livewire' ? { ...v } : l.kind === 'alpine' ? { html: v } : { php: v };
+  };
+  LAB.asFiles = (l, v) => asFiles(l, v);
+  for (const k of FRAME_KINDS) FILES[k] = (l) => {
+    const names = [...new Set([...Object.keys(asFiles(l, l.starter)), ...Object.keys(asFiles(l, l.solution))])];
+    return names.map((n) => ({ key: n, name: n, mode: modeFor(n) }));
+  };
 
   function renderLesson(lesson) {
     current && current.dispose();
@@ -326,7 +353,7 @@
     const track = trackById[lesson.track];
     renderHeader(track.id);
     $('#menuBtn').style.visibility = '';
-    document.title = lesson.title + ' · Laravel Lab';
+    document.title = lesson.title + ' · Code Lab';
     const pos = lessons.indexOf(lesson);
     const prev = lessons[pos - 1], next = lessons[pos + 1];
     const files = FILES[lesson.kind](lesson);
@@ -338,6 +365,8 @@
 
     const panels = lesson.kind === 'php'
       ? [['checks', 'Checks'], ['output', 'Output'], ['trace', 'What happened'], ['tables', 'Database']]
+      : lesson.kind === 'next' ? [['preview', 'Preview'], ['trace', 'What happened'], ['console', 'Console'], ['checks', 'Checks']]
+      : isFrame(lesson) ? [['preview', 'Preview'], ['console', 'Console'], ['checks', 'Checks']]
       : lesson.kind === 'alpine'
         ? [['preview', 'Preview'], ['checks', 'Checks']]
         : [['preview', 'Preview'], ['network', 'Network'], ['checks', 'Checks'], ['tables', 'Database']];
@@ -345,7 +374,8 @@
     $('#app').innerHTML = `
       <div class="lesson">
         <nav class="rail" id="rail" aria-label="Lessons">
-          ${LAB.tracks.map((t) => `<h4>${esc(t.title)}</h4>${t.lessons.map((l) => `<a href="#${l.id}" ${l.id === lesson.id ? 'aria-current="true"' : ''}><span class="dot ${store.done[l.id] ? 'done' : ''}" data-dot="${l.id}"></span>${esc(l.title)}</a>`).join('')}`).join('')}
+          <div class="rail-groups">${GROUPS.filter((g) => tracksIn(g.id).length).map((g) => `<a href="#${firstOpen(tracksIn(g.id)[0]).id}" class="${g.id === groupOf(track) ? 'on' : ''}">${esc(g.title)}</a>`).join('')}</div>
+          ${tracksIn(groupOf(track)).map((t) => `<h4>${esc(t.title)}</h4>${t.lessons.map((l) => `<a href="#${l.id}" ${l.id === lesson.id ? 'aria-current="true"' : ''}><span class="dot ${store.done[l.id] ? 'done' : ''}" data-dot="${l.id}"></span>${esc(l.title)}</a>`).join('')}`).join('')}
         </nav>
         <article class="guide" id="guide">
           <div class="crumb">${esc(track.title)} · lesson ${lesson.index + 1} of ${track.lessons.length}</div>
@@ -368,7 +398,7 @@
             <button class="btn small ghost" id="solBtn">Show the solution</button>
           </div>
           <div id="solution"></div>
-          <details class="real" open><summary>In a real Laravel app</summary><div class="inner prose">${lesson.real || ''}</div></details>
+          <details class="real" open><summary>${esc(track.realTitle || 'In a real Laravel app')}</summary><div class="inner prose">${lesson.real || ''}</div></details>
           <div class="lesson-foot">
             ${prev ? `<a class="btn small" href="#${prev.id}">← ${esc(prev.title)}</a>` : '<span></span>'}
             ${next ? `<a class="btn small" href="#${next.id}">${esc(next.title)} →</a>` : ''}
@@ -382,7 +412,7 @@
           <div class="editor-wrap" id="editor"></div>
           <div class="run-bar">
             <button class="btn primary" id="runBtn">Run ▶</button>
-            <span class="status" id="status">${lesson.kind === 'php' ? 'PHP loads the first time you press Run.' : 'Press Run to see it work.'}</span>
+            <span class="status" id="status">${lesson.kind === 'php' ? 'PHP loads the first time you press Run.' : lesson.kind === 'react' || lesson.kind === 'next' ? 'Your JSX is compiled in the browser when you press Run.' : 'Press Run to see it work.'}</span>
           </div>
           <div class="panels">
             <div class="panel-tabs" role="tablist" aria-label="Results">${panels.map(([k, label], i) => `<button class="panel-tab" role="tab" data-panel="${k}" aria-selected="${i === 0}">${label} <span class="badge" data-badge="${k}" hidden></span></button>`).join('')}</div>
@@ -398,6 +428,7 @@
       state.code[key] = value;
       clearTimeout(state.saveT);
       state.saveT = setTimeout(() => { store.code[lesson.id] = { ...state.code }; save(); }, 300);
+      if (lesson.kind === 'web') { clearTimeout(state.liveT); state.liveT = setTimeout(() => run(state, { quiet: true, live: true }), 700); }
     }, () => run(state));
     state.editor = editor;
     const openFile = (key) => {
@@ -454,6 +485,7 @@
     // preview tools for livewire
     if (lesson.kind === 'livewire') setupLivewirePane(state);
     if (lesson.kind === 'alpine') state.previewHost = $('[data-pane=preview] .preview-host');
+    if (isFrame(lesson)) setupFramePane(state);
 
     $('#rail').addEventListener('click', (e) => { if (e.target.closest('a')) closeRail(); });
     $('#guide').scrollTop = 0;
@@ -464,6 +496,9 @@
       lesson,
       dispose() {
         clearTimeout(state.saveT);
+        clearTimeout(state.liveT);
+        state.frame && state.frame.destroy();
+        state.disposed = true;
         store.code[lesson.id] = { ...state.code };
         save();
         state.sim && state.sim.destroy();
@@ -476,11 +511,14 @@
     switch (k) {
       case 'checks': return '<p class="empty">Run your code to see which checks pass.</p>';
       case 'output': return '<p class="empty">Whatever your code echoes appears here.</p>';
-      case 'trace': return '<p class="empty">A step-by-step story of what the framework did during your run: middleware, gate decisions, events, queries.</p>';
+      case 'trace': if (lesson.kind === 'next') return '<p class="empty">What the Next.js server and the browser did: which route matched, which components rendered on the server, which went to the browser, server actions and route handlers.</p>';
+        return '<p class="empty">A step-by-step story of what the framework did during your run: middleware, gate decisions, events, queries.</p>';
       case 'tables': return '<p class="empty">The in-memory database, table by table, after your code ran.</p>';
-      case 'preview': return lesson.kind === 'livewire'
+      case 'preview': if (isFrame(lesson)) return framePaneHtml(lesson);
+        return lesson.kind === 'livewire'
         ? `<div class="preview-tools"><label>Network delay <select id="latency"><option value="0">none</option><option value="400" selected>400 ms</option><option value="1200">1.2 s</option></select></label><button class="btn small ghost" id="tamperBtn" title="Change the stored snapshot the way someone could in DevTools">Tamper with the snapshot</button><button class="btn small ghost" id="remountBtn">Remount</button></div><div class="preview-host" aria-live="polite"></div>`
         : '<div class="preview-host" aria-live="polite"></div>';
+      case 'console': return '<p class="empty">console.log() output, errors and network requests from the preview show up here.</p><ol class="console" id="console"></ol>';
       case 'network': return '<p class="empty">Each server round-trip appears here: what the browser sent, what PHP did, and what came back.</p><ol class="net" id="net"></ol>';
     }
     return '';
@@ -547,6 +585,92 @@
     badge('tables', String(count));
   }
 
+  /* ------------------------------------------------------------ frame pane (web, react, next) */
+  function framePaneHtml(lesson) {
+    const bar = lesson.kind === 'next'
+      ? `<div class="addr"><button class="icon-btn sm" data-nav="back" aria-label="Back">←</button><button class="icon-btn sm" data-nav="forward" aria-label="Forward">→</button><button class="icon-btn sm" data-nav="reload" aria-label="Reload">⟳</button><form class="addr-form"><span class="host">localhost:3000</span><input id="addrInput" aria-label="Address" value="${esc(lesson.startUrl || '/')}" spellcheck="false" autocomplete="off"></form><span class="addr-title" id="addrTitle"></span></div>`
+      : `<div class="addr"><span class="vp-label">Width</span>${[['', 'Full'], ['768', 'Tablet 768'], ['375', 'Phone 375']].map(([w, l], i) => `<button class="vp ${i === 0 ? 'on' : ''}" data-vp="${w}">${l}</button>`).join('')}<span class="addr-title" id="addrTitle"></span></div>`;
+    return `<div class="frame-pane">${bar}<div class="frame-host" id="frameHost"></div></div>`;
+  }
+  function setupFramePane(state) {
+    const pane = $('[data-pane=preview]');
+    pane.classList.add('fill');
+    $$('[data-vp]', pane).forEach((b) => b.addEventListener('click', () => {
+      $$('[data-vp]', pane).forEach((x) => x.classList.toggle('on', x === b));
+      state.vp = b.dataset.vp ? Number(b.dataset.vp) : null;
+      if (state.frame) state.frame.iframe.style.width = state.vp ? state.vp + 'px' : '';
+    }));
+    const nav = (fn) => { const w = state.frame && state.frame.win && state.frame.win.__labNext; if (w) fn(w); };
+    $$('[data-nav]', pane).forEach((b) => b.addEventListener('click', () => nav((n) => n[b.dataset.nav]())));
+    const form = $('.addr-form', pane);
+    form && form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      let v = $('#addrInput').value.trim().replace(/^https?:\/\/localhost:3000/, '') || '/';
+      if (!v.startsWith('/')) v = '/' + v;
+      nav((n) => n.navigate(v));
+    });
+  }
+  const consoleLine = (e) => `<li class="lv-${esc(e.level)}">${e.side && e.side !== 'browser' ? `<span class="side side-${esc(e.side)}">${esc(e.side)}</span>` : e.level === 'net' ? '<span class="side side-net">fetch</span>' : ''}<pre>${esc(e.text)}</pre>${e.where ? `<span class="src">${esc(e.where)}</span>` : ''}</li>`;
+  function drawConsole(logs) {
+    const list = $('#console');
+    if (!list) return;
+    list.innerHTML = logs.map(consoleLine).join('');
+    const errs = logs.filter((l) => l.level === 'error').length;
+    badge('console', logs.length ? String(logs.length) : '', errs ? 'bad' : '');
+    const intro = list.previousElementSibling;
+    if (intro) intro.hidden = logs.length > 0;
+  }
+  function drawFrameTrace(trace) {
+    const pane = $('[data-pane=trace]');
+    if (!pane) return;
+    pane.innerHTML = trace.length ? traceHtml(trace) : '<p class="empty">Nothing happened yet.</p>';
+    badge('trace', trace.length ? String(trace.length) : '');
+  }
+  async function runFrame(state, opts) {
+    const lesson = state.lesson;
+    if ((lesson.kind === 'react' || lesson.kind === 'next') && !window.Babel) setStatus('Loading the JSX compiler (Babel, about 3 MB, cached afterwards)…');
+    const host = $('#frameHost');
+    const files = { ...state.code };
+    const prevScroll = opts.live && state.frame ? (() => { try { return state.frame.win.scrollY; } catch (e) { return 0; } })() : 0;
+    const old = state.frame;
+    const logs = [], trace = [];
+    let drawT;
+    const redraw = () => { clearTimeout(drawT); drawT = setTimeout(() => { if (state.frame === frame || !frame) { drawConsole(logs); if (lesson.kind === 'next') drawFrameTrace(trace); } }, 30); };
+    let frame = null;
+    const f = await LAB.mountFrame(host, lesson, files, {
+      width: state.vp,
+      onLog: (e) => { logs.push(e); redraw(); },
+      onTrace: (e) => { trace.push(e); redraw(); },
+      onUrl: (u, title) => { const i = $('#addrInput'); if (i && document.activeElement !== i) i.value = u; const t = $('#addrTitle'); if (t) t.textContent = title || ''; },
+    });
+    frame = f;
+    if (state.disposed) { f.destroy(); return []; }
+    old && old.destroy();
+    state.frame = f;
+    if (prevScroll) try { f.win.scrollTo(0, prevScroll); } catch (e) {}
+    const t = $('#addrTitle');
+    if (t && lesson.kind !== 'next') t.textContent = (f.doc && f.doc.title) || '';
+    drawConsole(logs);
+    if (lesson.kind === 'next') drawFrameTrace(trace);
+    if (opts.quiet) return [];
+    // checks run on a separate hidden copy, so clicking around in the preview doesn't affect them
+    const hidden = document.createElement('div');
+    hidden.className = 'check-host frame-check';
+    document.body.appendChild(hidden);
+    let checks;
+    let cf;
+    try {
+      cf = await LAB.mountFrame(hidden, lesson, files, {});
+      if (cf.compileErrors.length) checks = cf.compileErrors.map((e) => ({ ok: false, msg: `${e.file}${e.line ? ':' + e.line : ''} does not compile: ${String(e.message).split('\n')[0]}` }));
+      else {
+        const tt = LAB.makeFrameTester(cf);
+        await tt.settle();
+        checks = await runJsChecks(lesson, null, null, tt);
+      }
+    } finally { cf && cf.destroy(); hidden.remove(); }
+    return checks;
+  }
+
   /* ------------------------------------------------------------ Livewire pane */
   function setupLivewirePane(state) {
     state.previewHost = $('[data-pane=preview] .preview-host');
@@ -603,7 +727,8 @@
 
   /* ------------------------------------------------------------ run */
   async function run(state, opts = {}) {
-    if (state.running) return;
+    if (state.running) { if (opts.live) { clearTimeout(state.liveT); state.liveT = setTimeout(() => run(state, opts), 400); } return; }
+    if (state.disposed) return;
     state.running = true;
     const lesson = state.lesson;
     const btn = $('#runBtn');
@@ -626,6 +751,9 @@
         drawTables(parsed.panels.tables);
         drawChecks(checks);
         state.lastMs = Math.round(performance.now() - t0);
+      } else if (isFrame(lesson)) {
+        checks = await runFrame(state, opts);
+        if (!opts.quiet) drawChecks(checks);
       } else if (lesson.kind === 'alpine') {
         const html = state.code.html || '';
         mountHtml(state.previewHost, html);
@@ -664,7 +792,9 @@
           drawChecks(checks);
         }
       }
-      if (opts.quiet || opts.previewOnly) {
+      if (opts.live) {
+        setStatus('Preview updated as you typed. Press Run to check.');
+      } else if (opts.quiet || opts.previewOnly) {
         setStatus('Ready. Interact with the preview, then press Run to check.');
       } else {
         const okN = checks.filter((c) => c.ok).length;
