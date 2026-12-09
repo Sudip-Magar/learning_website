@@ -123,7 +123,7 @@
       return `<a href="#${firstOpen(t).id}" title="${esc(ts.map((x) => x.title).join(', '))}" ${g.id === activeGroup ? 'aria-current="true"' : ''}>${esc(g.title)}</a>`;
     }).join('');
     const done = lessons.filter((l) => store.done[l.id]).length;
-    $('#topProgress').innerHTML = `<b>${done}</b> of ${lessons.length} lessons done`;
+    $('#topProgress').innerHTML = `<b>${done}</b><span class="long"> of ${lessons.length} lessons done</span><span class="short">/${lessons.length}</span>`;
   }
 
   /* ------------------------------------------------------------ home */
@@ -131,6 +131,7 @@
     current && current.dispose();
     current = null;
     renderHeader(null);
+    document.body.classList.remove('in-lesson');
     $('#menuBtn').style.visibility = 'hidden';
     document.title = 'Code Lab';
     const last = store.last && byId[store.last];
@@ -352,6 +353,7 @@
     save();
     const track = trackById[lesson.track];
     renderHeader(track.id);
+    document.body.classList.add('in-lesson');
     $('#menuBtn').style.visibility = '';
     document.title = lesson.title + ' · Code Lab';
     const pos = lessons.indexOf(lesson);
@@ -372,7 +374,7 @@
         : [['preview', 'Preview'], ['network', 'Network'], ['checks', 'Checks'], ['tables', 'Database']];
 
     $('#app').innerHTML = `
-      <div class="lesson">
+      <div class="lesson view-guide" id="lesson">
         <nav class="rail" id="rail" aria-label="Lessons">
           <div class="rail-groups">${GROUPS.filter((g) => tracksIn(g.id).length).map((g) => `<a href="#${firstOpen(tracksIn(g.id)[0]).id}" class="${g.id === groupOf(track) ? 'on' : ''}">${esc(g.title)}</a>`).join('')}</div>
           ${tracksIn(groupOf(track)).map((t) => `<h4>${esc(t.title)}</h4>${t.lessons.map((l) => `<a href="#${l.id}" ${l.id === lesson.id ? 'aria-current="true"' : ''}><span class="dot ${store.done[l.id] ? 'done' : ''}" data-dot="${l.id}"></span>${esc(l.title)}</a>`).join('')}`).join('')}
@@ -384,7 +386,8 @@
           <div class="prose">${lesson.intro || ''}</div>
           <h2><span class="num">2</span> Your task</h2>
           <ol class="steps">${(lesson.steps || []).map((s, i) => `<li class="${stepsTicked[i] ? 'ticked' : ''}"><input type="checkbox" data-step="${i}" aria-label="Mark step ${i + 1} done" ${stepsTicked[i] ? 'checked' : ''}><div class="body">${s}</div></li>`).join('')}</ol>
-          <p class="empty" style="margin-top:10px">Press <b>Run</b> or <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to check your work.</p>
+          <p class="empty desk-only" style="margin-top:10px">Press <b>Run</b> or <kbd>Ctrl</kbd> + <kbd>Enter</kbd> to check your work.</p>
+          <div class="section-actions m-only"><button class="btn primary" data-goto="code">Write the code →</button></div>
           <div class="done-banner ${store.done[lesson.id] ? 'show' : ''}" id="doneBanner">
             <strong>Lesson complete.</strong> Every check passes.
             ${lesson.try && lesson.try.length ? ' Try the experiments below before moving on.' : ''}
@@ -421,6 +424,11 @@
             </div>
           </div>
         </section>
+        <nav class="m-tabs" aria-label="Lesson views">
+          <button data-goto="guide" aria-selected="true"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v15H6.5A2.5 2.5 0 0 0 4 20.5zM4 20.5A2.5 2.5 0 0 0 6.5 23H20v-5"/></svg>Learn</button>
+          <button data-goto="code" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></svg>Code</button>
+          <button data-goto="result" aria-selected="false"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 9h18"/></svg>Result <span class="badge" data-badge="m-result" hidden></span></button>
+        </nav>
       </div>`;
 
     const state = { lesson, code, running: false, sim: null, previewHost: null, log: [] };
@@ -440,6 +448,15 @@
     $$('.file-tab').forEach((b) => b.addEventListener('click', () => openFile(b.dataset.file)));
     $$('.panel-tab').forEach((b) => b.addEventListener('click', () => showPane(b.dataset.panel)));
     $('#runBtn').addEventListener('click', () => run(state));
+    state.setView = (v) => {
+      const el = $('#lesson');
+      if (!el) return;
+      el.classList.remove('view-guide', 'view-code', 'view-result');
+      el.classList.add('view-' + v);
+      $$('.m-tabs [data-goto]').forEach((b) => b.setAttribute('aria-selected', String(b.dataset.goto === v)));
+      if (v === 'code') setTimeout(() => editor.refresh(), 0);
+    };
+    $$('[data-goto]').forEach((b) => b.addEventListener('click', () => state.setView(b.dataset.goto)));
     $('#resetBtn').addEventListener('click', async () => {
       if (!(await confirmBox('Reset this lesson’s code?', 'Your code for this lesson is replaced by the starter code. This cannot be undone.', 'Reset code'))) return;
       Object.assign(state.code, starter);
@@ -534,6 +551,7 @@
     b.hidden = text === '' || text == null;
     b.textContent = text;
     b.className = 'badge' + (cls ? ' ' + cls : '');
+    if (k === 'checks') badge('m-result', text, cls);
   }
   function setStatus(text, cls) {
     const s = $('#status');
@@ -589,7 +607,7 @@
   function framePaneHtml(lesson) {
     const bar = lesson.kind === 'next'
       ? `<div class="addr"><button class="icon-btn sm" data-nav="back" aria-label="Back">←</button><button class="icon-btn sm" data-nav="forward" aria-label="Forward">→</button><button class="icon-btn sm" data-nav="reload" aria-label="Reload">⟳</button><form class="addr-form"><span class="host">localhost:3000</span><input id="addrInput" aria-label="Address" value="${esc(lesson.startUrl || '/')}" spellcheck="false" autocomplete="off"></form><span class="addr-title" id="addrTitle"></span></div>`
-      : `<div class="addr"><span class="vp-label">Width</span>${[['', 'Full'], ['768', 'Tablet 768'], ['375', 'Phone 375']].map(([w, l], i) => `<button class="vp ${i === 0 ? 'on' : ''}" data-vp="${w}">${l}</button>`).join('')}<span class="addr-title" id="addrTitle"></span></div>`;
+      : `<div class="addr vp-bar"><span class="vp-label">Width</span>${[['', 'Full'], ['768', 'Tablet 768'], ['375', 'Phone 375']].map(([w, l], i) => `<button class="vp ${i === 0 ? 'on' : ''}" data-vp="${w}">${l}</button>`).join('')}<span class="addr-title" id="addrTitle"></span></div>`;
     return `<div class="frame-pane">${bar}<div class="frame-host" id="frameHost"></div></div>`;
   }
   function setupFramePane(state) {
@@ -803,6 +821,7 @@
         if (lesson.kind === 'php') showPane(passed ? (($('[data-badge=output]') || {}).hidden === false ? 'output' : 'checks') : 'checks');
         if (!passed && lesson.kind !== 'php') showPane('checks');
         if (passed) complete(lesson);
+        if (isPhone() && state.setView && $('#lesson.view-code')) state.setView('result');
       }
     } catch (e) {
       setStatus(String(e && e.message || e), 'bad');
@@ -823,6 +842,8 @@
     renderHeader(lesson.track);
     if (first) toast('Lesson complete: ' + lesson.title);
   }
+
+  const isPhone = () => window.matchMedia('(max-width: 760px)').matches;
 
   /* ------------------------------------------------------------ rail toggle */
   function closeRail() { const r = $('#rail'); r && r.classList.remove('open'); $('#menuBtn').setAttribute('aria-expanded', 'false'); }
@@ -850,6 +871,12 @@
       const open = r.classList.toggle('open');
       $('#menuBtn').setAttribute('aria-expanded', String(open));
     });
+    // tap outside the open lesson drawer closes it
+    document.addEventListener('click', (e) => {
+      const r = $('#rail');
+      if (r && r.classList.contains('open') && !e.target.closest('#rail, #menuBtn')) closeRail();
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeRail(); });
     window.addEventListener('hashchange', route);
     window.addEventListener('beforeunload', () => current && current.dispose());
     route();
