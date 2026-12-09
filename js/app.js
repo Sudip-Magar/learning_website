@@ -871,6 +871,31 @@
       const open = r.classList.toggle('open');
       $('#menuBtn').setAttribute('aria-expanded', String(open));
     });
+    // Hosts sometimes inject a floating badge at the bottom of the page (e.g. "Powered by Netlify").
+    // On phones it would cover the Learn / Code / Result tab bar, so lift the bar above it.
+    const OWN = new Set(['app', 'toast']);
+    const measureHostBadge = () => {
+      let lift = 0;
+      const consider = (el) => {
+        const cs = getComputedStyle(el);
+        if (cs.position !== 'fixed' || cs.display === 'none' || cs.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        if (r.height > 0 && r.height < 140 && r.bottom > innerHeight - 40) lift = Math.max(lift, Math.ceil(innerHeight - r.top + 6));
+        return true;
+      };
+      for (const el of document.body.children) {
+        if (OWN.has(el.id) || /^(SCRIPT|STYLE|HEADER|MAIN)$/.test(el.tagName) || el.matches('.check-host, .modal-back')) continue;
+        if (consider(el)) continue;
+        // the badge may sit inside a wrapper element (or a custom element)
+        [...el.querySelectorAll('*')].slice(0, 60).forEach(consider);
+      }
+      document.documentElement.style.setProperty('--host-badge', lift + 'px');
+    };
+    new MutationObserver(() => requestAnimationFrame(measureHostBadge)).observe(document.body, { childList: true });
+    window.addEventListener('resize', measureHostBadge);
+    setTimeout(measureHostBadge, 1500);
+    setTimeout(measureHostBadge, 5000);
+
     // tap outside the open lesson drawer closes it
     document.addEventListener('click', (e) => {
       const r = $('#rail');
